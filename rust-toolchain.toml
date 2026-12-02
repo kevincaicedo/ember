@@ -1,0 +1,4 @@
+[toolchain]
+# The same pinned stable toolchain as InfinityDB, whose crates Ember builds on.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]

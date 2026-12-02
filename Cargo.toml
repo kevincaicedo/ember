@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The fuzz targets build with cargo-fuzz on a nightly toolchain (see fuzz/Cargo.toml).
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Ember's own crates. The edges between them are checked by scripts/check-dep-dag.py.
+ember-types = { path = "crates/ember-types" }
+ember-kernel = { path = "crates/ember-kernel" }
+ember-sim = { path = "crates/ember-sim" }
+ember-edge = { path = "crates/ember-edge" }
+
+# InfinityDB, at one pinned revision for every crate (ADR-0001 D2). Ember may use only the
+# crates listed in docs/dep-dag.toml. To build against a local checkout, see
+# .cargo/config.example.toml.
+inf-foundation = { git = "https://github.com/kevincaicedo/infinitydb", rev = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463" }
+inf-alloc = { git = "https://github.com/kevincaicedo/infinitydb", rev = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463" }
+inf-runtime = { git = "https://github.com/kevincaicedo/infinitydb", rev = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463" }
+inf-simd = { git = "https://github.com/kevincaicedo/infinitydb", rev = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463" }
+inf-log = { git = "https://github.com/kevincaicedo/infinitydb", rev = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463" }
+
+# Third-party crates that run on a cell. Each one is on the allowlist in docs/dep-dag.toml,
+# with the reason it is there (ADR-0001 D3).
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+aes-gcm-siv = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+
+# Tests only. Never a dependency of code that runs on a cell.
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+# The simulator seals and hashes every record, so build dependencies with optimizations
+# even in a debug build. Ember's own crates stay unoptimized, with their checks on.
+[profile.dev.package."*"]
+opt-level = 3

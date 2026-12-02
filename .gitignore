@@ -1,0 +1,5 @@
+/target
+.DS_Store
+# Local override that points the InfinityDB dependency at a checkout on this machine.
+# Copy .cargo/config.example.toml to .cargo/config.toml to use it.
+/.cargo/config.toml

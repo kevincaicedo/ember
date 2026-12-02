@@ -1,0 +1,17 @@
+[package]
+name = "ember-edge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ember's HTTP edge, sans-I/O: a strict HTTP/1.1 parser and response writer"
+
+[dependencies]
+ember-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "ember-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ember's deterministic simulator: drivers, scenarios, oracles and canaries"
+
+[features]
+# Builds the kernel with its planted bugs, so each oracle can be shown to catch one.
+canary = ["ember-kernel/canary"]
+
+[dependencies]
+ember-types.workspace = true
+ember-kernel.workspace = true
+inf-foundation.workspace = true
+inf-alloc.workspace = true
+inf-runtime.workspace = true
+inf-log.workspace = true
+
+[lints]
+workspace = true

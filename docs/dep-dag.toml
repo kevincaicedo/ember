@@ -1,0 +1,36 @@
+# Which crates each Ember crate may depend on. scripts/check-dep-dag.py checks every rule
+# here against `cargo metadata`, and CI runs it (ADR-0001 D2, gate `seam_adr`).
+#
+# A new edge is a decision: add it here with its reason in the same change.
+
+# The one InfinityDB revision every `inf-*` dependency is pinned to.
+revision = "a1a69c9e50da9ff84a32e1b68ac77612d88fd463"
+
+# InfinityDB crates Ember must never reach, directly or through another crate.
+# `inf-server` holds the RESP plane; `inf-wire` is the RESP protocol.
+forbidden = ["inf-server", "inf-wire"]
+
+# InfinityDB crates that any Ember crate may use in tests only.
+tests_only = ["inf-sim"]
+
+# Normal dependencies on InfinityDB crates, per Ember crate.
+[infinitydb]
+ember-types = []
+ember-kernel = ["inf-foundation", "inf-runtime", "inf-simd"]
+# `inf-log` gives the simulator InfinityDB's simulated disk (`fs::sim::SimDisk`).
+ember-sim = ["inf-foundation", "inf-alloc", "inf-runtime", "inf-log"]
+ember-edge = []
+
+# Third-party crates an Ember crate may depend on outside tests (ADR-0001 D3). Code on a cell
+# must be deterministic, so each entry says why the crate is here and where its time and
+# randomness come from.
+[third_party]
+blake3 = "The shard hash chain, seal nonces and key derivation (ADR-0004 D3, D7). Pure computation: no clock and no randomness. Built with the `pure` feature, so no C or assembly"
+aes-gcm-siv = "Sealing record payloads (ADR-0004 D7). The nonce is derived from the record's position, never drawn at random"
+
+# Normal dependencies between Ember's own crates.
+[ember]
+ember-types = []
+ember-kernel = ["ember-types"]
+ember-sim = ["ember-types", "ember-kernel"]
+ember-edge = ["ember-types"]

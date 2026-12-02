@@ -1,0 +1,942 @@
+//! A whole kernel under faults (phase M0.5, first part).
+//!
+//! One seed makes one world: clients that create aprocs and post messages, a fake model
+//! provider, fake tools, a disk that loses power, and a kernel that restarts from its log.
+//! The kernel runs on InfinityDB's real loop, through [`KernelPlane`].
+//!
+//! The checks stand outside the kernel. They see what a client sees, what the fake provider
+//! and the fake tools receive, and the bytes on the disk that an fsync has covered, which
+//! they decode with `ember-types` alone:
+//!
+//! | Oracle | What it requires | Observed at |
+//! |---|---|---|
+//! | O1 | Whatever a client was told is durable: a `201`, a `202`, a committed turn | The moment the client is told |
+//! | O4 | No effect is sent without a durable `Intent`, nor sent again without a durable `EffectAttempt`. An irreversible effect is sent once | The fake tool, when the call arrives |
+//! | O6 | An aproc and its children are never billed more tokens than its budget | The fake provider's bills |
+//! | O7 | The state recovery rebuilds from the log equals the state the kernel held | Every power cut that finds nothing in flight, and the end |
+//! | O10 | Each accepted message is consumed by one turn, or dead-lettered. A turn's input is exactly the messages its cursor advance covers | The log at the end |
+//! | O13 | After the faults stop, every accepted message reaches a turn, a dead letter or a held aproc, and the world comes to rest | The end, with a bound on iterations |
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use ember_kernel::cell::{CellLimits, KernelPlane};
+use ember_kernel::devlog::{self, DevLog};
+#[cfg(feature = "canary")]
+use ember_kernel::kernel::Planted;
+use ember_kernel::kernel::{
+    Call, Completion, CreateRequest, Created, Incoming, Kernel, KernelConfig, LoggedBatch,
+    ModelOutcome, Outbound, Posted, ToolOutcome,
+};
+use ember_types::keys;
+use ember_types::{
+    Apid, AprocState, BatchView, EffectClass, FailReason, Hash16, Lsn, MsgSource, Payload,
+    ResultStatus, SchedClass, SealContext, StopReason, Text, Usage, open, tenant_key,
+};
+use inf_alloc::BufferPool;
+use inf_foundation::CellId;
+use inf_foundation::bounded::{Cap, CapCensus, CapFill};
+use inf_foundation::time::{Nanos, VirtualClock};
+use inf_log::fs::sim::SimDisk;
+use inf_log::fs::{SegmentFile, SegmentFs};
+use inf_runtime::{CellLoop, ExecutorLayout, LoopConfig, Reserved, TimerSet};
+
+use crate::driver::SimDriver;
+use crate::rng::Rng;
+
+const WHEEL_TIMER: Cap = Cap::entries::<1>("ember-wheel", CapFill::Serving);
+const LOG_DIR: &str = "/ember";
+const LOG_PATH: &str = "/ember/cell-0.log";
+const TENANT: u32 = 7;
+/// Iterations after which a world that has not come to rest is reported as stalled.
+const ITERATION_LIMIT: u64 = 60_000;
+
+/// What one world should do.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WorldOptions {
+    /// Cut the power up to three times while clients are active, and restart each time.
+    pub crashes: bool,
+    /// The planted bug to run with.
+    #[cfg(feature = "canary")]
+    pub canary: Option<Planted>,
+}
+
+impl WorldOptions {
+    /// A world with or without power cuts, and no planted bug.
+    #[must_use]
+    pub fn new(crashes: bool) -> WorldOptions {
+        WorldOptions {
+            crashes,
+            #[cfg(feature = "canary")]
+            canary: None,
+        }
+    }
+}
+
+/// What one world found.
+#[derive(Clone, Debug, Default)]
+pub struct WorldReport {
+    /// The seed that replays this world.
+    pub seed: u64,
+    /// Every broken check, in words, each starting with its oracle's name.
+    pub violations: Vec<String>,
+    /// A hash of everything observable.
+    pub trace_hash: u64,
+    /// Loop iterations run, over all boots.
+    pub iterations: u64,
+    /// Power cuts that happened while clients were active.
+    pub restarts: u32,
+    /// Aprocs the log holds at the end, children included.
+    pub aprocs: usize,
+    /// Messages a client was told were accepted.
+    pub accepted: usize,
+    /// Turns in the log at the end.
+    pub turns: usize,
+    /// Model calls the fake provider received.
+    pub model_calls: u64,
+    /// Effects the fake tools received.
+    pub tool_sends: u64,
+    /// Effects sent again after a restart.
+    pub resends: u64,
+    /// Aprocs held at the end.
+    pub held: usize,
+    /// Dead letters in the log at the end.
+    pub dead_letters: usize,
+    /// Answers the kernel dropped at a gate.
+    pub gate_drops: u64,
+    /// Power cuts that found nothing in flight, where O7 compared the two states.
+    pub quiet_cuts: u32,
+}
+
+/// What the durable part of the log says, read from outside the kernel.
+#[derive(Default)]
+struct Observed {
+    /// How many bytes of the file have been read, and the last batch read.
+    offset: usize,
+    last_lsn: Lsn,
+    parents: BTreeMap<Apid, Option<Apid>>,
+    /// Each message: its position, its tokens, and whether a client could have sent it.
+    msgs: BTreeMap<(Apid, Hash16), (u64, u32)>,
+    by_aseq: BTreeMap<Apid, BTreeMap<u64, u32>>,
+    attempts: BTreeMap<(Apid, u64), u32>,
+    /// Each turn: its position, its attempt, and its cursor.
+    turns: BTreeMap<Apid, Vec<(u64, u64, u64)>>,
+    dead: BTreeSet<(Apid, Hash16)>,
+    intents: BTreeMap<Hash16, EffectClass>,
+    resends: BTreeSet<(Hash16, u16)>,
+    held: BTreeSet<Apid>,
+    exited: BTreeSet<Apid>,
+    broken: Option<String>,
+}
+
+impl Observed {
+    /// Reads the durable bytes that were not read yet.
+    fn follow(&mut self, image: &[u8], durable_len: usize, config: &KernelConfig) {
+        let end = durable_len.min(image.len());
+        if end <= self.offset || self.broken.is_some() {
+            return;
+        }
+        let recovery = devlog::recover_after(&image[self.offset..end], self.last_lsn);
+        self.offset += recovery.valid_bytes as usize;
+        self.last_lsn = recovery.last_lsn;
+        for batch in &recovery.batches {
+            if let Err(error) = self.read_batch(batch, config) {
+                self.broken = Some(format!("batch {} does not decode: {error}", batch.lsn));
+                return;
+            }
+        }
+    }
+
+    fn read_batch(
+        &mut self,
+        batch: &devlog::RecoveredBatch,
+        config: &KernelConfig,
+    ) -> Result<(), ember_types::DecodeError> {
+        let view = BatchView::parse(&batch.bytes)?;
+        for record in view.records() {
+            let Some(kind) = record.header.record_type() else { continue };
+            let plain = if kind.is_sealed() {
+                let context = SealContext {
+                    key_id: view.header().key_id,
+                    shard: batch.shard,
+                    owner_epoch: batch.owner_epoch,
+                    boot: batch.boot,
+                    tenant: record.header.tenant,
+                    sseq: record.header.sseq,
+                    part: 0,
+                    type_field: record.header.type_field,
+                    ver: record.header.ver,
+                };
+                open(
+                    &tenant_key(&config.generation_key, record.header.tenant),
+                    &context,
+                    record.payload,
+                )?
+            } else {
+                record.payload.to_vec()
+            };
+            let payload = Payload::decode(kind, record.header.ver, &plain)?;
+            let Some(head) = payload.head() else { continue };
+            let (apid, aseq) = (head.apid, head.aseq);
+            match &payload {
+                Payload::Create(create) => {
+                    self.parents.insert(apid, create.parent);
+                }
+                Payload::Msg(msg) => {
+                    self.msgs.insert((apid, msg.msg_id), (aseq, msg.tokens));
+                    self.by_aseq.entry(apid).or_default().insert(aseq, msg.tokens);
+                }
+                Payload::Attempt(attempt) => {
+                    self.attempts.insert((apid, aseq), attempt.est_input_tokens);
+                }
+                Payload::Turn(turn) => {
+                    let turns = self.turns.entry(apid).or_default();
+                    turns.push((aseq, turn.attempt_aseq, turn.mailbox_upto));
+                }
+                Payload::DeadLetter(dead) => {
+                    self.dead.insert((apid, dead.msg_id));
+                }
+                Payload::Intent(intent) => {
+                    self.intents.insert(intent.key, intent.class);
+                }
+                Payload::EffectAttempt(again) => {
+                    self.resends.insert((again.key, again.attempt));
+                }
+                Payload::State(state) => match state.to {
+                    AprocState::Held => {
+                        self.held.insert(apid);
+                    }
+                    AprocState::Exited => {
+                        self.held.remove(&apid);
+                        self.exited.insert(apid);
+                    }
+                    _ => {
+                        self.held.remove(&apid);
+                    }
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The root of an aproc's family: budgets are given down from it.
+    fn root(&self, mut apid: Apid) -> Apid {
+        while let Some(Some(parent)) = self.parents.get(&apid) {
+            apid = *parent;
+        }
+        apid
+    }
+}
+
+struct Root {
+    key: Vec<u8>,
+    budget: u64,
+    apid: Option<Apid>,
+}
+
+struct Post {
+    apid: Apid,
+    id: Vec<u8>,
+    body: Vec<u8>,
+    tokens: u32,
+    /// Whether the client got an answer: accepted, a duplicate of an accepted one, or gone.
+    answered: bool,
+    accepted: bool,
+}
+
+struct ModelInFlight {
+    due: u64,
+    apid: Apid,
+    attempt_aseq: u64,
+    boot: u64,
+    outcome: ModelOutcome,
+}
+
+struct ToolInFlight {
+    due: u64,
+    apid: Apid,
+    key: Hash16,
+    outcome: ToolOutcome,
+}
+
+/// FNV-1a, so the trace hash needs no hasher with a random key.
+struct Fnv(u64);
+
+impl Fnv {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+}
+
+/// Everything that outlives a power cut: the disk, the clients, the provider and the tools.
+struct World {
+    rng: Rng,
+    #[cfg(feature = "canary")]
+    canary: Option<Planted>,
+    disk: SimDisk,
+    clock: Rc<VirtualClock>,
+    now: u64,
+    roots: Vec<Root>,
+    posts: Vec<Post>,
+    to_post: usize,
+    models: Vec<ModelInFlight>,
+    tools: Vec<ToolInFlight>,
+    billed: BTreeMap<Apid, u64>,
+    sends_seen: BTreeMap<Hash16, u32>,
+    observed: Observed,
+    hash: Fnv,
+    report: WorldReport,
+}
+
+type Cell = CellLoop<SimDriver, Rc<VirtualClock>>;
+
+impl World {
+    fn config(&self, boot: u64) -> KernelConfig {
+        #[allow(unused_mut, reason = "the canary build sets a field")]
+        let mut config = KernelConfig::dev(boot);
+        #[cfg(feature = "canary")]
+        {
+            config.canary = self.canary;
+        }
+        config
+    }
+
+    fn violation(&mut self, text: String) {
+        if self.report.violations.len() < 20 {
+            self.report.violations.push(text);
+        }
+    }
+
+    /// Reads the part of the log an fsync has covered, as a power cut would leave it.
+    fn observe(&mut self, cell: &Cell, boot: u64) {
+        let image = self.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
+        let config = self.config(boot);
+        self.observed.follow(&image, cell.driver().synced_len() as usize, &config);
+        if let Some(broken) = self.observed.broken.take() {
+            self.violation(format!("O1: the durable log is unreadable: {broken}"));
+        }
+    }
+
+    /// Starts the cell: a fresh kernel on an empty file, or one recovered from the log.
+    fn boot(&mut self, boot: u64) -> Result<(Cell, KernelPlane, Box<dyn SegmentFile>), String> {
+        let (dir, path) = (Path::new(LOG_DIR), Path::new(LOG_PATH));
+        let image = self.disk.contents(path);
+        let file: Box<dyn SegmentFile> = match image {
+            None => {
+                self.disk.create_dir_all(dir).map_err(|e| e.to_string())?;
+                let file = self.disk.create_segment(path, 0).map_err(|e| e.to_string())?;
+                self.disk.sync_dir(dir).map_err(|e| e.to_string())?;
+                Box::new(file)
+            }
+            Some(_) => Box::new(self.disk.open_write(path).map_err(|e| e.to_string())?),
+        };
+        let fd = file.raw_fd().ok_or("a simulated file has a descriptor")?;
+        let image = image.unwrap_or_default();
+        let recovery = devlog::recover(&image);
+        let batches = recovery.batches.iter().map(|batch| LoggedBatch {
+            shard: batch.shard,
+            owner_epoch: batch.owner_epoch,
+            boot: batch.boot,
+            bytes: &batch.bytes,
+        });
+        let kernel = Kernel::recover(self.config(boot), batches, Nanos(self.now))
+            .map_err(|error| format!("recovery refused the log: {error:?}"))?;
+        let log = DevLog::resume(fd, recovery.valid_bytes, recovery.last_lsn).with_boot(boot);
+
+        let (census, serve_mark) = CapCensus::new(CellId(0));
+        let mut timers = TimerSet::build(WHEEL_TIMER, &census).map_err(|e| format!("{e:?}"))?;
+        let Reserved::Owner(wheel_timer) = timers.reserve(0) else {
+            return Err("the one timer position is taken".into());
+        };
+        let executor = ExecutorLayout::new(&census).build().map_err(|e| format!("{e:?}"))?;
+        let driver = SimDriver::new(self.disk.clone(), self.rng.next_u64(), self.rng.below(4))
+            .resumed_at(recovery.valid_bytes);
+        let cell = CellLoop::new(
+            driver,
+            Rc::clone(&self.clock),
+            BufferPool::new(4, 1024),
+            LoopConfig::default(),
+            serve_mark,
+            timers,
+            executor,
+        );
+        let limits = CellLimits {
+            slices_per_iteration: 1 + self.rng.below(24) as u32,
+            timers_per_iteration: 1 + self.rng.below(16) as u32,
+        };
+        // What recovery read is durable: the observer starts again from the file.
+        self.observed = Observed::default();
+        Ok((cell, KernelPlane::new(kernel, log, wheel_timer, limits), file))
+    }
+
+    /// Clients create aprocs and post messages. After a restart they send again whatever
+    /// got no answer, with the same key.
+    fn clients_act(&mut self, plane: &mut KernelPlane) {
+        let now = Nanos(self.now);
+        for index in 0..self.roots.len() {
+            if self.roots[index].apid.is_some() {
+                continue;
+            }
+            let request = CreateRequest {
+                tenant: TENANT,
+                key: keys::idempotency_hash(&self.roots[index].key),
+                body_hash: keys::body_hash(b"create"),
+                agent: Text::default(),
+                agent_version: 1,
+                class: SchedClass::ALL[index % 3],
+                budget_tokens: self.roots[index].budget,
+            };
+            match plane.kernel_mut().create(now, request) {
+                // Known only when the `201` arrives.
+                Created::New(_) | Created::Committing => {}
+                Created::Existing(apid) => self.roots[index].apid = Some(apid),
+                Created::Mismatch | Created::Exhausted => {
+                    self.violation("O1: a create with its own key was refused".into());
+                }
+            }
+        }
+        // Send again what got no answer. A repeat of a message that is already there is
+        // answered at once.
+        for index in 0..self.posts.len() {
+            if !self.posts[index].answered {
+                self.send(plane, index);
+            }
+        }
+        let known: Vec<Apid> = self.roots.iter().filter_map(|root| root.apid).collect();
+        if known.is_empty() || self.posts.len() >= self.to_post || !self.rng.one_in(3) {
+            return;
+        }
+        for _ in 0..1 + self.rng.below(3) {
+            if self.posts.len() >= self.to_post {
+                break;
+            }
+            // Mostly the aprocs the client created, sometimes one of their children.
+            let children: Vec<Apid> = plane.kernel().aprocs().map(|aproc| aproc.apid).collect();
+            let apid = if self.rng.one_in(5) && !children.is_empty() {
+                children[self.rng.below(children.len() as u64) as usize]
+            } else {
+                known[self.rng.below(known.len() as u64) as usize]
+            };
+            let number = self.posts.len() as u64;
+            let body: Vec<u8> = if self.rng.one_in(12) {
+                vec![b'x'; 5_000 + self.rng.below(4_000) as usize]
+            } else {
+                format!("message {number}").into_bytes()
+            };
+            let tokens = 40 + self.rng.below(2_500) as u32;
+            let id = format!("post-{number}").into_bytes();
+            self.posts.push(Post { apid, id, body, tokens, answered: false, accepted: false });
+            self.send(plane, self.posts.len() - 1);
+        }
+    }
+
+    fn send(&mut self, plane: &mut KernelPlane, index: usize) {
+        let post = &self.posts[index];
+        let message = Incoming {
+            msg_id: keys::idempotency_hash(&post.id),
+            source: MsgSource::Client,
+            sender: None,
+            tokens: post.tokens,
+            body: post.body.clone(),
+        };
+        match plane.kernel_mut().post(Nanos(self.now), post.apid, message) {
+            // Answered when the `202` or the `410` arrives.
+            Posted::Accepted { .. } | Posted::Gone | Posted::Committing => {}
+            Posted::Duplicate { .. } => {
+                // The first copy survived a power cut, so the client may be told again.
+                self.posts[index].answered = true;
+                self.posts[index].accepted = true;
+            }
+            Posted::Unknown => self.posts[index].answered = true,
+            Posted::Mismatch => {
+                self.violation("O10: a repeat with the same body was refused".into())
+            }
+        }
+    }
+
+    /// Hands the kernel the answers that are due.
+    fn deliver(&mut self, plane: &mut KernelPlane) {
+        let now = self.now;
+        let (due, later): (Vec<ModelInFlight>, Vec<ModelInFlight>) =
+            std::mem::take(&mut self.models).into_iter().partition(|call| call.due <= now);
+        self.models = later;
+        for call in due {
+            plane.kernel_mut().model_done(
+                Nanos(now),
+                call.apid,
+                call.attempt_aseq,
+                call.boot,
+                call.outcome,
+            );
+        }
+        let (due, later): (Vec<ToolInFlight>, Vec<ToolInFlight>) =
+            std::mem::take(&mut self.tools).into_iter().partition(|send| send.due <= now);
+        self.tools = later;
+        for send in due {
+            plane.kernel_mut().tool_done(Nanos(now), send.apid, send.key, send.outcome);
+        }
+    }
+
+    /// The fake provider: decides the answer when the call arrives, and bills it then.
+    fn model_call(
+        &mut self,
+        apid: Apid,
+        attempt_aseq: u64,
+        boot: u64,
+        input: u32,
+        max_output: u32,
+        is_root: bool,
+    ) {
+        self.report.model_calls += 1;
+        let due = self.now + 1_000_000 + self.rng.below(30_000_000);
+        let outcome = if self.rng.one_in(8) {
+            let reason = [
+                FailReason::RateLimited,
+                FailReason::ProviderError,
+                FailReason::Stalled,
+                FailReason::Truncated,
+            ][self.rng.below(4) as usize];
+            // A truncated stream was billed for what it sent. The others cost nothing.
+            let usage = (reason == FailReason::Truncated).then(|| Usage {
+                input,
+                output: 1 + self.rng.below(u64::from(max_output)) as u32,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            ModelOutcome::Failed { reason, status: 0, usage }
+        } else {
+            let mut calls = Vec::new();
+            match self.rng.below(100) {
+                0..55 => {}
+                55..75 => calls.push(self.tool_call()),
+                75..82 => {
+                    calls.push(self.tool_call());
+                    calls.push(self.tool_call());
+                }
+                82..90 => {
+                    calls.push(Call::Sleep { nanos: 1_000_000 + self.rng.below(200_000_000) })
+                }
+                90..96 if is_root => {
+                    calls.push(Call::Spawn { budget_tokens: 2_000 + self.rng.below(8_000) });
+                }
+                90..100 if !is_root => calls.push(Call::Exit),
+                _ => {}
+            }
+            let output_len =
+                if self.rng.one_in(15) { 6_000 } else { 20 + self.rng.below(400) as usize };
+            ModelOutcome::Completed(Completion {
+                model: Text::default(),
+                usage: Usage {
+                    input,
+                    output: 1 + self.rng.below(u64::from(max_output)) as u32,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                stop: if calls.is_empty() { StopReason::EndTurn } else { StopReason::ToolUse },
+                output: vec![b'o'; output_len],
+                calls,
+                duration_ms: 1,
+            })
+        };
+        let bill = match &outcome {
+            ModelOutcome::Completed(completion) => {
+                u64::from(completion.usage.input) + u64::from(completion.usage.output)
+            }
+            ModelOutcome::Failed { usage: Some(usage), .. } => {
+                u64::from(usage.input) + u64::from(usage.output)
+            }
+            ModelOutcome::Failed { usage: None, .. } => 0,
+        };
+        *self.billed.entry(apid).or_insert(0) += bill;
+        self.models.push(ModelInFlight { due, apid, attempt_aseq, boot, outcome });
+    }
+
+    fn tool_call(&mut self) -> Call {
+        let (tool, class) = match self.rng.below(100) {
+            0..40 => ("search", EffectClass::Pure),
+            40..85 => ("crm.update", EffectClass::Idempotent),
+            _ => ("email.send", EffectClass::Irreversible),
+        };
+        let args = format!("{{\"n\":{}}}", self.rng.below(1_000_000)).into_bytes();
+        Call::Tool { tool: tool.to_owned(), class, args }
+    }
+
+    /// A fake tool: checks the call against the durable log when it arrives (O4).
+    fn tool_send(&mut self, apid: Apid, key: Hash16, class: EffectClass, send: u16) {
+        self.report.tool_sends += 1;
+        if send > 1 {
+            self.report.resends += 1;
+        }
+        let seen = self.sends_seen.entry(key).or_insert(0);
+        *seen += 1;
+        let times = *seen;
+        if !self.observed.intents.contains_key(&key) {
+            self.violation(format!("O4: {apid} sent an effect with no durable intent"));
+        }
+        if send > 1 && !self.observed.resends.contains(&(key, send)) {
+            self.violation(format!(
+                "O4: {apid} sent an effect again with no durable EffectAttempt"
+            ));
+        }
+        if times > 1 && matches!(class, EffectClass::Irreversible | EffectClass::Unknown) {
+            self.violation(format!("O4: {apid} sent an irreversible effect {times} times"));
+        }
+        let due = self.now + 500_000 + self.rng.below(20_000_000);
+        let status = if self.rng.one_in(10) { ResultStatus::ToolError } else { ResultStatus::Ok };
+        let outcome = ToolOutcome {
+            status,
+            code: 200,
+            output: vec![b'r'; 10 + self.rng.below(200) as usize],
+        };
+        self.tools.push(ToolInFlight { due, apid, key, outcome });
+    }
+
+    /// Takes what the kernel released, and checks each item against the durable log.
+    fn receive(&mut self, cell: &Cell, plane: &mut KernelPlane, boot: u64) {
+        let released = plane.take_outbound();
+        if released.is_empty() {
+            return;
+        }
+        self.observe(cell, boot);
+        for outbound in released {
+            match outbound {
+                Outbound::Created { apid, key } => {
+                    self.hash.bytes(&apid.to_bytes());
+                    if !self.observed.parents.contains_key(&apid) {
+                        self.violation(format!(
+                            "O1: {apid} was acknowledged before it was durable"
+                        ));
+                    }
+                    for root in &mut self.roots {
+                        if keys::idempotency_hash(&root.key) == key {
+                            root.apid = Some(apid);
+                        }
+                    }
+                }
+                Outbound::Accepted { apid, msg_id, aseq } => {
+                    self.hash.u64(aseq);
+                    if self.observed.msgs.get(&(apid, msg_id)).map(|(at, _)| *at) != Some(aseq) {
+                        self.violation(format!(
+                            "O1: a message to {apid} was acknowledged before it was durable"
+                        ));
+                    }
+                    for post in &mut self.posts {
+                        if post.apid == apid && keys::idempotency_hash(&post.id) == msg_id {
+                            post.answered = true;
+                            post.accepted = true;
+                        }
+                    }
+                }
+                Outbound::Gone { apid, msg_id } => {
+                    if !self.observed.dead.contains(&(apid, msg_id)) {
+                        self.violation(format!(
+                            "O1: a dead letter of {apid} was reported before it was durable"
+                        ));
+                    }
+                    for post in &mut self.posts {
+                        if post.apid == apid && keys::idempotency_hash(&post.id) == msg_id {
+                            post.answered = true;
+                        }
+                    }
+                }
+                Outbound::TurnCommitted { apid, aseq } => {
+                    self.hash.u64(aseq);
+                    let durable = self
+                        .observed
+                        .turns
+                        .get(&apid)
+                        .is_some_and(|turns| turns.iter().any(|t| t.0 == aseq));
+                    if !durable {
+                        self.violation(format!(
+                            "O1: a turn of {apid} was shown before it was durable"
+                        ));
+                    }
+                }
+                Outbound::ModelCall {
+                    apid,
+                    attempt_aseq,
+                    boot,
+                    input_tokens,
+                    max_output_tokens,
+                    ..
+                } => {
+                    if !self.observed.attempts.contains_key(&(apid, attempt_aseq)) {
+                        self.violation(format!(
+                            "O6: a model call of {apid} started with no durable attempt"
+                        ));
+                    }
+                    let is_root = self.observed.parents.get(&apid) == Some(&None);
+                    self.model_call(
+                        apid,
+                        attempt_aseq,
+                        boot,
+                        input_tokens,
+                        max_output_tokens,
+                        is_root,
+                    );
+                }
+                Outbound::ToolSend { apid, key, class, send, .. } => {
+                    self.tool_send(apid, key, class, send)
+                }
+                Outbound::StateChanged { .. } => {}
+            }
+        }
+    }
+
+    /// Whether the clients are done and nothing is on its way.
+    fn at_rest(&self, plane: &KernelPlane) -> bool {
+        self.posts.len() >= self.to_post
+            && self.posts.iter().all(|post| post.answered)
+            && self.roots.iter().all(|root| root.apid.is_some())
+            && self.models.is_empty()
+            && self.tools.is_empty()
+            && plane.settled()
+            && plane.kernel().next_deadline().is_none()
+    }
+
+    /// The checks on the whole log, once the world is at rest and the power is cut.
+    fn check_the_end(&mut self, live_hash: u64) {
+        let image = self.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
+        let config = self.config(u64::MAX);
+        let recovery = devlog::recover(&image);
+        let batches = || {
+            recovery.batches.iter().map(|batch| LoggedBatch {
+                shard: batch.shard,
+                owner_epoch: batch.owner_epoch,
+                boot: batch.boot,
+                bytes: &batch.bytes,
+            })
+        };
+        // O7: the state the log defines is the state the kernel held.
+        match Kernel::replay(config.clone(), batches()) {
+            Ok(replayed) if replayed.state_hash() == live_hash => {}
+            Ok(_) => self.violation(
+                "O7: the kernel's state at rest is not the state its log defines".into(),
+            ),
+            Err(error) => self.violation(format!("O7: the log does not replay: {error:?}")),
+        }
+        let mut log = Observed::default();
+        log.follow(&image, image.len(), &config);
+        if let Some(broken) = log.broken.take() {
+            self.violation(format!("O1: the log at rest is unreadable: {broken}"));
+        }
+        // O1 once more: what clients were told survived the last power cut.
+        for index in 0..self.posts.len() {
+            let post = &self.posts[index];
+            let id = keys::idempotency_hash(&post.id);
+            if post.accepted && !log.msgs.contains_key(&(post.apid, id)) {
+                let text = format!("O1: an accepted message to {} is not in the log", post.apid);
+                self.violation(text);
+            }
+        }
+        // O10: cursors only advance, and a turn's input is the messages its advance covers.
+        let mut violations = Vec::new();
+        for (apid, turns) in &log.turns {
+            let mut cursor = 0;
+            for &(aseq, attempt_aseq, upto) in turns {
+                if upto <= cursor {
+                    violations.push(format!(
+                        "O10: turn {aseq} of {apid} did not advance the mailbox cursor"
+                    ));
+                }
+                let covered: u64 = log
+                    .by_aseq
+                    .get(apid)
+                    .map(|msgs| {
+                        msgs.range(cursor + 1..=upto).map(|(_, tokens)| u64::from(*tokens)).sum()
+                    })
+                    .unwrap_or(0);
+                let input = log.attempts.get(&(*apid, attempt_aseq)).copied().map(u64::from);
+                if input != Some(covered.min(u64::from(u32::MAX))) {
+                    violations.push(format!(
+                        "O10: turn {aseq} of {apid} consumed messages worth {covered} tokens, but its call was given {input:?}"
+                    ));
+                }
+                cursor = upto.max(cursor);
+            }
+        }
+        // O10 and O13: the fate of every accepted message.
+        for post in self.posts.iter().filter(|post| post.accepted) {
+            let id = keys::idempotency_hash(&post.id);
+            let Some(&(aseq, _)) = log.msgs.get(&(post.apid, id)) else { continue };
+            let cursor =
+                log.turns.get(&post.apid).and_then(|turns| turns.last()).map_or(0, |turn| turn.2);
+            let consumed = aseq <= cursor;
+            let dead = log.dead.contains(&(post.apid, id));
+            if consumed && dead {
+                violations.push(format!(
+                    "O10: a message to {} was consumed and dead-lettered",
+                    post.apid
+                ));
+            }
+            if !consumed && !dead && !log.held.contains(&post.apid) {
+                violations.push(format!(
+                    "O13: an accepted message to {} reached no turn, no dead letter and no held aproc",
+                    post.apid
+                ));
+            }
+        }
+        // O6: a family is never billed more than its root's budget.
+        let mut family: BTreeMap<Apid, u64> = BTreeMap::new();
+        for (apid, billed) in &self.billed {
+            *family.entry(log.root(*apid)).or_insert(0) += billed;
+        }
+        for root in &self.roots {
+            let Some(apid) = root.apid else { continue };
+            let billed = family.get(&apid).copied().unwrap_or(0);
+            if billed > root.budget {
+                violations.push(format!(
+                    "O6: {apid} and its children were billed {billed} tokens of a budget of {}",
+                    root.budget
+                ));
+            }
+        }
+        for text in violations {
+            self.violation(text);
+        }
+        self.report.aprocs = log.parents.len();
+        self.report.turns = log.turns.values().map(Vec::len).sum();
+        self.report.held = log.held.len();
+        self.report.dead_letters = log.dead.len();
+        self.hash.bytes(&image);
+    }
+}
+
+/// Runs the world of `seed` and returns what it found. The same seed and options always
+/// give the same report.
+#[must_use]
+pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
+    let mut rng = Rng::new(seed ^ 0x05EE_D0FA_C311);
+    let roots = (0..1 + rng.below(6))
+        .map(|index| Root {
+            key: format!("create-{index}").into_bytes(),
+            budget: 6_000 + rng.below(150_000),
+            apid: None,
+        })
+        .collect();
+    let to_post = 10 + rng.below(70) as usize;
+    // Every draw happens whatever the options are, so a seed names the same world.
+    let cut_points: Vec<u64> = (0..rng.below(4)).map(|_| 3 + rng.below(90)).collect();
+    let mut world = World {
+        rng,
+        #[cfg(feature = "canary")]
+        canary: options.canary,
+        disk: SimDisk::new(),
+        clock: Rc::new(VirtualClock::new(Nanos(1_000_000_000))),
+        now: 1_000_000_000,
+        roots,
+        posts: Vec::new(),
+        to_post,
+        models: Vec::new(),
+        tools: Vec::new(),
+        billed: BTreeMap::new(),
+        sends_seen: BTreeMap::new(),
+        observed: Observed::default(),
+        hash: Fnv(0xCBF2_9CE4_8422_2325),
+        report: WorldReport { seed, ..WorldReport::default() },
+    };
+    let mut cuts = if options.crashes { cut_points } else { Vec::new() };
+    cuts.sort_unstable();
+    cuts.reverse();
+
+    let mut boot = 0;
+    let mut live_hash = None;
+    'boots: loop {
+        boot += 1;
+        let (mut cell, mut plane, file) = match world.boot(boot) {
+            Ok(parts) => parts,
+            Err(error) => {
+                world.violation(format!("O7: boot {boot} failed: {error}"));
+                break;
+            }
+        };
+        // A restart is over when the next cut point, counted from this boot, is reached.
+        let cut_at = cuts.pop().map(|after| world.report.iterations + after);
+        loop {
+            world.clients_act(&mut plane);
+            world.deliver(&mut plane);
+            if let Err(error) = cell.run_iteration(&mut plane) {
+                world.violation(format!("O13: the loop failed: {error}"));
+                break 'boots;
+            }
+            world.report.iterations += 1;
+            world.receive(&cell, &mut plane, boot);
+            let step = 50_000 + world.rng.below(4_000_000);
+            world.now += step;
+            world.clock.advance(Nanos(step));
+            if plane.failed() {
+                world.violation("O13: the plane stopped with no fault injected".into());
+                break 'boots;
+            }
+            if cut_at.is_some_and(|at| world.report.iterations >= at) {
+                // The power cut. Calls to tools die with the process. The provider still
+                // answers the calls it has, and the restarted kernel must drop those answers.
+                let quiet = plane.settled();
+                let before = plane.kernel().state_hash();
+                world.report.gate_drops += plane.kernel().stats().gate_drops;
+                drop((cell, plane, file));
+                let cut_seed = world.rng.next_u64();
+                world.disk.power_cut(cut_seed);
+                world.tools.clear();
+                world.report.restarts += 1;
+                if quiet {
+                    // O7: nothing was in flight, so the log must define the same state.
+                    world.report.quiet_cuts += 1;
+                    let image = world.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
+                    let recovery = devlog::recover(&image);
+                    let batches = recovery.batches.iter().map(|batch| LoggedBatch {
+                        shard: batch.shard,
+                        owner_epoch: batch.owner_epoch,
+                        boot: batch.boot,
+                        bytes: &batch.bytes,
+                    });
+                    match Kernel::replay(world.config(boot), batches) {
+                        Ok(replayed) if replayed.state_hash() == before => {}
+                        Ok(_) => world.violation(
+                            "O7: the state after a quiet power cut is not the state before it"
+                                .into(),
+                        ),
+                        Err(error) => {
+                            world.violation(format!("O7: the log does not replay: {error:?}"))
+                        }
+                    }
+                }
+                continue 'boots;
+            }
+            if world.at_rest(&plane) {
+                live_hash = Some(plane.kernel().state_hash());
+                world.report.gate_drops += plane.kernel().stats().gate_drops;
+                break 'boots;
+            }
+            if world.report.iterations >= ITERATION_LIMIT {
+                let waiting = world.posts.iter().filter(|post| !post.answered).count();
+                world.violation(format!(
+                    "O13: not at rest after {ITERATION_LIMIT} iterations ({waiting} posts unanswered, {} model calls and {} tool calls open)",
+                    world.models.len(),
+                    world.tools.len()
+                ));
+                live_hash = Some(plane.kernel().state_hash());
+                break 'boots;
+            }
+        }
+    }
+    // The last power cut: the world is at rest, so nothing may be lost.
+    let cut_seed = world.rng.next_u64();
+    world.disk.power_cut(cut_seed);
+    if let Some(live_hash) = live_hash {
+        world.check_the_end(live_hash);
+    }
+    world.report.accepted = world.posts.iter().filter(|post| post.accepted).count();
+    world.hash.u64(world.report.iterations);
+    world.report.trace_hash = world.hash.0;
+    world.report
+}

@@ -1,0 +1,22 @@
+[package]
+name = "ember-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ember's CellPlane: aprocs run as slices inside an InfinityDB cell loop"
+
+[features]
+# Planted bugs for the simulator's oracles (milestone rule 5). Never enabled in a shipping
+# build: scripts/check-dep-dag.py refuses a normal edge that turns it on.
+canary = []
+
+[dependencies]
+ember-types.workspace = true
+inf-foundation.workspace = true
+inf-runtime.workspace = true
+inf-simd.workspace = true
+
+[lints]
+workspace = true

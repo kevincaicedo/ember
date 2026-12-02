@@ -1,0 +1,12 @@
+# Copy this file to .cargo/config.toml (which git ignores) to build Ember against a local
+# InfinityDB checkout instead of the pinned revision in Cargo.toml.
+#
+# Change the paths to where your checkout lives. Keep the checkout at the pinned revision,
+# or say in the pull request which revision you built against.
+
+[patch."https://github.com/kevincaicedo/infinitydb"]
+inf-foundation = { path = "../../../../database/infinitydb/crates/inf-foundation" }
+inf-alloc = { path = "../../../../database/infinitydb/crates/inf-alloc" }
+inf-runtime = { path = "../../../../database/infinitydb/crates/inf-runtime" }
+inf-simd = { path = "../../../../database/infinitydb/crates/inf-simd" }
+inf-log = { path = "../../../../database/infinitydb/crates/inf-log" }

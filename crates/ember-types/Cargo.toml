@@ -1,0 +1,18 @@
+[package]
+name = "ember-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ember's identifiers and, from M0.2, the versioned log record encoding"
+
+[dependencies]
+blake3.workspace = true
+aes-gcm-siv.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
