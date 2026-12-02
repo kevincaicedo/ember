@@ -26,13 +26,13 @@ use ember_kernel::devlog::{self, DevLog};
 #[cfg(feature = "canary")]
 use ember_kernel::kernel::Planted;
 use ember_kernel::kernel::{
-    Call, Completion, CreateRequest, Created, Incoming, Kernel, KernelConfig, LoggedBatch,
+    Aproc, Call, Completion, CreateRequest, Created, Incoming, Kernel, KernelConfig, LoggedBatch,
     ModelOutcome, Outbound, Posted, ToolOutcome,
 };
 use ember_types::keys;
 use ember_types::{
-    Apid, AprocState, BatchView, EffectClass, FailReason, Hash16, Lsn, MsgSource, Payload,
-    ResultStatus, SchedClass, SealContext, StopReason, Text, Usage, open, tenant_key,
+    Apid, AprocState, EffectClass, FailReason, Hash16, Lsn, MsgSource, Payload, ResultStatus,
+    SchedClass, StopReason, Text, Usage,
 };
 use inf_alloc::BufferPool;
 use inf_foundation::CellId;
@@ -44,6 +44,7 @@ use inf_runtime::{CellLoop, ExecutorLayout, LoopConfig, Reserved, TimerSet};
 
 use crate::driver::SimDriver;
 use crate::rng::Rng;
+use crate::walker::{self, Walk};
 
 const WHEEL_TIMER: Cap = Cap::entries::<1>("ember-wheel", CapFill::Serving);
 const LOG_DIR: &str = "/ember";
@@ -105,6 +106,8 @@ pub struct WorldReport {
     pub dead_letters: usize,
     /// Answers the kernel dropped at a gate.
     pub gate_drops: u64,
+    /// Comparisons of a kernel with the walker's reading of the log (O7).
+    pub walks: u64,
     /// Power cuts that found nothing in flight, where O7 compared the two states.
     pub quiet_cuts: u32,
 }
@@ -153,30 +156,8 @@ impl Observed {
         batch: &devlog::RecoveredBatch,
         config: &KernelConfig,
     ) -> Result<(), ember_types::DecodeError> {
-        let view = BatchView::parse(&batch.bytes)?;
-        for record in view.records() {
-            let Some(kind) = record.header.record_type() else { continue };
-            let plain = if kind.is_sealed() {
-                let context = SealContext {
-                    key_id: view.header().key_id,
-                    shard: batch.shard,
-                    owner_epoch: batch.owner_epoch,
-                    boot: batch.boot,
-                    tenant: record.header.tenant,
-                    sseq: record.header.sseq,
-                    part: 0,
-                    type_field: record.header.type_field,
-                    ver: record.header.ver,
-                };
-                open(
-                    &tenant_key(&config.generation_key, record.header.tenant),
-                    &context,
-                    record.payload,
-                )?
-            } else {
-                record.payload.to_vec()
-            };
-            let payload = Payload::decode(kind, record.header.ver, &plain)?;
+        for record in walker::records(batch, &config.generation_key)? {
+            let payload = record.payload;
             let Some(head) = payload.head() else { continue };
             let (apid, aseq) = (head.apid, head.aseq);
             match &payload {
@@ -600,6 +581,80 @@ impl World {
         self.tools.push(ToolInFlight { due, apid, key, outcome });
     }
 
+    /// Adds one item that left the kernel to the trace. The trace holds every item, in the
+    /// order the kernel released it, so two runs of a seed that differ anywhere differ here.
+    fn trace(&mut self, outbound: &Outbound) {
+        match outbound {
+            Outbound::Created { apid, key } => {
+                self.hash.u64(1);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.bytes(key);
+            }
+            Outbound::Accepted { apid, msg_id, aseq } => {
+                self.hash.u64(2);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.bytes(msg_id);
+                self.hash.u64(*aseq);
+            }
+            Outbound::Gone { apid, msg_id } => {
+                self.hash.u64(3);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.bytes(msg_id);
+            }
+            Outbound::ModelCall {
+                apid,
+                attempt_aseq,
+                boot,
+                attempt,
+                input_tokens,
+                max_output_tokens,
+            } => {
+                self.hash.u64(4);
+                self.hash.bytes(&apid.to_bytes());
+                for value in [
+                    *attempt_aseq,
+                    *boot,
+                    u64::from(*attempt),
+                    u64::from(*input_tokens),
+                    u64::from(*max_output_tokens),
+                ] {
+                    self.hash.u64(value);
+                }
+            }
+            Outbound::ToolSend { apid, key, tool, class, args, send } => {
+                self.hash.u64(5);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.bytes(key);
+                self.hash.bytes(tool.as_bytes());
+                self.hash.u64(u64::from(class.code()));
+                self.hash.bytes(args);
+                self.hash.u64(u64::from(*send));
+            }
+            Outbound::TurnCommitted { apid, aseq } => {
+                self.hash.u64(6);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.u64(*aseq);
+            }
+            Outbound::StateChanged { apid, to, reason } => {
+                self.hash.u64(7);
+                self.hash.bytes(&apid.to_bytes());
+                self.hash.u64(u64::from(to.code()));
+                self.hash.u64(u64::from(reason.code()));
+            }
+        }
+    }
+
+    /// O7 with the independent walker: the state the log defines, against a kernel's.
+    fn compare(&mut self, when: &str, walk: &Walk, kernel: &[Aproc]) {
+        self.report.walks += 1;
+        for rule in walk.broken.iter().take(3) {
+            self.violation(format!("O7: {when}, the log breaks a rule: {rule}"));
+        }
+        for difference in walk.differences(kernel.iter(), 3) {
+            self.violation(format!("O7: {when}, {difference}"));
+        }
+    }
+
     /// Takes what the kernel released, and checks each item against the durable log.
     fn receive(&mut self, cell: &Cell, plane: &mut KernelPlane, boot: u64) {
         let released = plane.take_outbound();
@@ -607,10 +662,11 @@ impl World {
             return;
         }
         self.observe(cell, boot);
+        self.hash.u64(self.report.iterations);
         for outbound in released {
+            self.trace(&outbound);
             match outbound {
                 Outbound::Created { apid, key } => {
-                    self.hash.bytes(&apid.to_bytes());
                     if !self.observed.parents.contains_key(&apid) {
                         self.violation(format!(
                             "O1: {apid} was acknowledged before it was durable"
@@ -623,7 +679,6 @@ impl World {
                     }
                 }
                 Outbound::Accepted { apid, msg_id, aseq } => {
-                    self.hash.u64(aseq);
                     if self.observed.msgs.get(&(apid, msg_id)).map(|(at, _)| *at) != Some(aseq) {
                         self.violation(format!(
                             "O1: a message to {apid} was acknowledged before it was durable"
@@ -649,7 +704,6 @@ impl World {
                     }
                 }
                 Outbound::TurnCommitted { apid, aseq } => {
-                    self.hash.u64(aseq);
                     let durable = self
                         .observed
                         .turns
@@ -704,7 +758,7 @@ impl World {
     }
 
     /// The checks on the whole log, once the world is at rest and the power is cut.
-    fn check_the_end(&mut self, live_hash: u64) {
+    fn check_the_end(&mut self, live_hash: u64, live: &[Aproc]) {
         let image = self.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
         let config = self.config(u64::MAX);
         let recovery = devlog::recover(&image);
@@ -723,6 +777,10 @@ impl World {
                 "O7: the kernel's state at rest is not the state its log defines".into(),
             ),
             Err(error) => self.violation(format!("O7: the log does not replay: {error:?}")),
+        }
+        match Walk::of(&recovery.batches, &config.generation_key) {
+            Ok(walk) => self.compare("at rest", &walk, live),
+            Err(error) => self.violation(format!("O7: the log at rest does not decode: {error}")),
         }
         let mut log = Observed::default();
         log.follow(&image, image.len(), &config);
@@ -850,6 +908,7 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
 
     let mut boot = 0;
     let mut live_hash = None;
+    let mut live = Vec::new();
     'boots: loop {
         boot += 1;
         let (mut cell, mut plane, file) = match world.boot(boot) {
@@ -882,38 +941,53 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
                 // answers the calls it has, and the restarted kernel must drop those answers.
                 let quiet = plane.settled();
                 let before = plane.kernel().state_hash();
+                let live: Vec<Aproc> = plane.kernel().aprocs().cloned().collect();
                 world.report.gate_drops += plane.kernel().stats().gate_drops;
                 drop((cell, plane, file));
                 let cut_seed = world.rng.next_u64();
                 world.disk.power_cut(cut_seed);
                 world.tools.clear();
                 world.report.restarts += 1;
-                if quiet {
-                    // O7: nothing was in flight, so the log must define the same state.
-                    world.report.quiet_cuts += 1;
-                    let image = world.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
-                    let recovery = devlog::recover(&image);
-                    let batches = recovery.batches.iter().map(|batch| LoggedBatch {
-                        shard: batch.shard,
-                        owner_epoch: batch.owner_epoch,
-                        boot: batch.boot,
-                        bytes: &batch.bytes,
-                    });
-                    match Kernel::replay(world.config(boot), batches) {
-                        Ok(replayed) if replayed.state_hash() == before => {}
-                        Ok(_) => world.violation(
-                            "O7: the state after a quiet power cut is not the state before it"
-                                .into(),
-                        ),
-                        Err(error) => {
-                            world.violation(format!("O7: the log does not replay: {error:?}"))
+                // O7: what recovery rebuilds from the bytes the cut left is what the log
+                // says, read by the walker. When nothing was in flight, it is also the
+                // state the kernel held.
+                let image = world.disk.contents(Path::new(LOG_PATH)).unwrap_or_default();
+                let recovery = devlog::recover(&image);
+                let config = world.config(boot);
+                let batches = recovery.batches.iter().map(|batch| LoggedBatch {
+                    shard: batch.shard,
+                    owner_epoch: batch.owner_epoch,
+                    boot: batch.boot,
+                    bytes: &batch.bytes,
+                });
+                let walk = Walk::of(&recovery.batches, &config.generation_key);
+                match (Kernel::replay(config, batches), walk) {
+                    (Ok(replayed), Ok(walk)) => {
+                        let rebuilt: Vec<Aproc> = replayed.aprocs().cloned().collect();
+                        world.compare("after a power cut", &walk, &rebuilt);
+                        if quiet {
+                            world.report.quiet_cuts += 1;
+                            world.compare("at a quiet power cut", &walk, &live);
+                            if replayed.state_hash() != before {
+                                world.violation(
+                                    "O7: the state after a quiet power cut is not the state before it"
+                                        .into(),
+                                );
+                            }
                         }
+                    }
+                    (Err(error), _) => {
+                        world.violation(format!("O7: the log does not replay: {error:?}"))
+                    }
+                    (_, Err(error)) => {
+                        world.violation(format!("O7: the log does not decode: {error}"))
                     }
                 }
                 continue 'boots;
             }
             if world.at_rest(&plane) {
                 live_hash = Some(plane.kernel().state_hash());
+                live = plane.kernel().aprocs().cloned().collect();
                 world.report.gate_drops += plane.kernel().stats().gate_drops;
                 break 'boots;
             }
@@ -925,6 +999,7 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
                     world.tools.len()
                 ));
                 live_hash = Some(plane.kernel().state_hash());
+                live = plane.kernel().aprocs().cloned().collect();
                 break 'boots;
             }
         }
@@ -933,7 +1008,7 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
     let cut_seed = world.rng.next_u64();
     world.disk.power_cut(cut_seed);
     if let Some(live_hash) = live_hash {
-        world.check_the_end(live_hash);
+        world.check_the_end(live_hash, &live);
     }
     world.report.accepted = world.posts.iter().filter(|post| post.accepted).count();
     world.hash.u64(world.report.iterations);

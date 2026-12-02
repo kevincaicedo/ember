@@ -282,6 +282,38 @@ A code is frozen. A new value is a new `ver` of the records that carry it.
 | `dead` | 1 exited |
 | `syscall` | model 1–4: complete, embed, transcribe, speak. context 10–13: assemble, compact, read, log.read. process 20–24: spawn, fork, exit, signal, wait. time 30–33: sleep, sleep_until, subscribe, yield. effects 40–43: tool.call, tool.subscribe, net.fetch, human.ask. memory 50–54: get, put, scan, search, share. hands 60–63: acquire, exec, fs, release. capability 70–73: list, attenuate, delegate, revoke |
 
+### 7.5 What each record does to an aproc
+
+This is the state a log defines. The kernel must hold exactly this after it replays a log, and the simulator checks it with a second reader that shares no code with the kernel (`ember-sim/src/walker.rs`, oracle O7).
+
+Every aproc record first sets the aproc's `aseq` to the record's `aseq`, and its head to the record's `sseq`. Then:
+
+| Record | Effect on the aproc |
+|---|---|
+| `Create` | The aproc exists: tenant from the record header, `parent`, `class`, a budget of `budget_tokens`, cursor 0, nothing spent, not held |
+| `Msg` | The message joins the mailbox with its `tokens`. With source `timer`, the timer whose id is the low 8 bytes of `msg_id` is cleared |
+| `DeadLetter` | The message with that `msg_id` leaves the mailbox |
+| `Attempt` | Reserves `est_input_tokens + max_output_tokens`: the budget drops by that much. The attempt is open |
+| `AttemptFailed` | Settles the open attempt (below). The count of failed attempts in a row rises by 1, unless the reason is `hedge_lost` |
+| `Turn` | Settles the open attempt. Failed attempts in a row become 0, turns rise by 1, and the cursor becomes `mailbox_upto`. Messages at or before the cursor leave the mailbox. Each `timer_op` sets its timer, or clears it when `at` is 0 |
+| `Intent` | The effect `key` is open, sent once |
+| `EffectAttempt` | The effect's send number becomes `attempt` |
+| `InDoubt` | The effect is in doubt |
+| `Result` | The effect is closed |
+| `Spawn` | The budget drops by `budget_tokens`, and children rise by 1 |
+| `State` | The lifecycle becomes `to` and the held reason becomes `reason`. `exited` clears every timer |
+| Any other | Nothing more |
+
+**Settling** an attempt replaces its reservation with what was used. `used` is the sum of the four `usage` fields. The budget gets back `reserved - used`, or nothing when more was used than reserved, and `spent` rises by `used`.
+
+Rules a log never breaks:
+
+- `Create` is at `aseq` 1, and every later record of the aproc is at the next `aseq`.
+- A record names an aproc that a `Create` made.
+- One attempt is open at a time. `AttemptFailed` and `Turn` name the open one.
+- `EffectAttempt`, `InDoubt` and `Result` name an open effect. An `Intent` opens a key that is not open.
+- `Turn.mailbox_upto` never moves back.
+
 ## 8. Bodies
 
 Defined by ADR-0004 D2 and D4.

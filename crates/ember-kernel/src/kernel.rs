@@ -56,6 +56,9 @@ pub enum Planted {
     CursorWithoutTurn,
     /// Drop the wake-up on some mailbox appends (oracle O13).
     DropWake,
+    /// Hand out what leaves the kernel in the order of a map with a random hasher (the
+    /// determinism check).
+    RandomOrder,
 }
 
 /// What a kernel is, and its limits.
@@ -421,6 +424,22 @@ impl Aproc {
     #[must_use]
     pub fn in_slice(&self) -> bool {
         self.slice != Slice::Idle
+    }
+
+    /// The model attempt with no outcome yet: its position and the tokens it reserved.
+    #[must_use]
+    pub fn open_attempt(&self) -> Option<(u64, u64)> {
+        self.open_attempt.as_ref().map(|open| (open.aseq, open.reserved))
+    }
+
+    /// Each open effect: its key, the number of its last send, and whether it is in doubt.
+    pub fn effects(&self) -> impl Iterator<Item = (Hash16, u16, bool)> + '_ {
+        self.effects.iter().map(|(key, effect)| (*key, effect.sends, effect.in_doubt))
+    }
+
+    /// Each timer that is set: its id and its deadline.
+    pub fn timer_entries(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.timers.iter().map(|(timer, at)| (*timer, *at))
     }
 }
 
@@ -1649,7 +1668,15 @@ impl Kernel {
 
     /// Takes what was released since the last call.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
-        std::mem::take(&mut self.out)
+        let out = std::mem::take(&mut self.out);
+        #[cfg(feature = "canary")]
+        if self.planted(Planted::RandomOrder) {
+            // The planted bug: iteration order of a map whose hasher has a random key.
+            let shuffled: std::collections::HashMap<usize, Outbound> =
+                out.into_iter().enumerate().collect();
+            return shuffled.into_values().collect();
+        }
+        out
     }
 
     // ----- recovery -----

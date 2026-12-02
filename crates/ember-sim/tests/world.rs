@@ -40,6 +40,8 @@ fn a_world_without_faults_keeps_every_oracle_green() {
     );
     assert!(reports.iter().filter(|r| r.aprocs > 3).count() > 100);
     assert!(reports.iter().all(|r| r.restarts == 0));
+    // The walker read every world's log.
+    assert_eq!(sum(|r| r.walks), 300);
 }
 
 #[test]
@@ -58,6 +60,9 @@ fn power_cuts_and_restarts_keep_every_oracle_green() {
     assert!(sum(|r| r.turns as u64) > 5_500, "turns: {}", sum(|r| r.turns as u64));
     // Answers from before a restart must reach the gate, or the gate is not tested.
     assert!(sum(|r| r.gate_drops) > 500, "gate drops: {}", sum(|r| r.gate_drops));
+    // The walker read the log after every power cut, and once more at rest.
+    let cuts = sum(|r| u64::from(r.restarts)) + sum(|r| u64::from(r.quiet_cuts));
+    assert_eq!(sum(|r| r.walks), cuts + 600);
 }
 
 #[test]
@@ -116,6 +121,13 @@ mod canaries {
         assert!(caught(Planted::UnloggedMutation, "O7", true) > 0);
     }
 
+    /// The kernel's own replay cannot see this one: the live path and recovery skip the
+    /// charge alike. The walker reads the log without the kernel's code, so it can.
+    #[test]
+    fn no_charge_turns_the_walker_red() {
+        assert!(caught(Planted::NoCharge, "O7", false) > 0);
+    }
+
     #[test]
     fn a_cursor_without_a_turn_turns_o10_red() {
         assert!(caught(Planted::CursorWithoutTurn, "O10", false) > 0);
@@ -124,5 +136,20 @@ mod canaries {
     #[test]
     fn a_dropped_wake_turns_o13_red() {
         assert!(caught(Planted::DropWake, "O13", false) > 0);
+    }
+
+    /// The determinism check: a seed run twice must give the same trace. A map with a random
+    /// hasher on the way out of the kernel must break that.
+    #[test]
+    fn a_random_order_changes_the_trace() {
+        let mut options = WorldOptions::new(true);
+        options.canary = Some(Planted::RandomOrder);
+        let differ = (0..200)
+            .filter(|&seed| {
+                run_world(seed, options).trace_hash != run_world(seed, options).trace_hash
+            })
+            .count();
+        println!("canary RandomOrder: the trace differs in {differ} of 200 seeds");
+        assert!(differ > 0);
     }
 }
