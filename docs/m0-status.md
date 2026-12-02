@@ -6,7 +6,7 @@
 
 | Phase | In the repository | Missing |
 |---|---|---|
-| **M0.1** Seam spike | The step mapping, confirmed on InfinityDB's real loop, timers, executor, clock and simulated disk. [Results](m0.1-seam-spike.md) | The run under InfinityDB's own `SimDriver`. The `inf-store` check. The four upstream ADRs |
+| **M0.1** Seam spike | The step mapping, confirmed on InfinityDB's real loop, timers, executor, clock and simulated disk. [Results](m0.1-seam-spike.md) | The run under InfinityDB's own `SimDriver`. The four upstream changes are drafted for InfinityDB and none is filed. The `inf-store` check is answered from InfinityDB's source and tests (yes at the store tier, not yet on a cell), and not yet by a test of Ember's own |
 | **M0.2** Types and log format | Batches, record headers, the hash chain, sealing, all 26 payloads, body references, derived keys. Three fuzz targets. [The format](interfaces-m0.md) | The owner's review of the 21 decisions in section 10. The 24 CPU-hour fuzz run. The freeze |
 | **M0.3** Kernel core | The aproc table, the mailbox with duplicate removal, the eight-state slice machine with typed gates, timers, spawn and exit, token budgets, the weighted picker, recovery from the log | InfinityDB's capped containers in place of `std` ones. The 256-byte aproc record (measured in M0.4). More than one shard per cell |
 | **M0.4** Parking at L1 | Nothing | All of it |
