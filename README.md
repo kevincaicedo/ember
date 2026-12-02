@@ -21,7 +21,7 @@ They are built and sold separately. Later, sandboxes can run inside Ember's runt
 |---|---|
 | `ember-types` | The aproc identifier, and log format v1: batches, record headers, the payloads of all 26 record types, the shard hash chain, sealing with AES-256-GCM-SIV, body references and derived keys |
 | `ember-kernel` | The kernel core without I/O (`kernel`): the aproc table, the mailbox, the slice machine, timers, spawn and exit, token budgets, parking and recovery. `KernelPlane` (`cell`), which runs it on InfinityDB's loop. `DevLog`, a stand-in for InfinityDB's cell log |
-| `ember-sim` | A seeded world: clients, a fake model provider, fake tools, a disk that loses power, and a kernel that restarts from its log. Six oracles and a determinism check watch it from outside, and nine planted bugs show that each one can turn red. A second reader of the log checks what the kernel rebuilds |
+| `ember-sim` | A seeded world: clients, a fake model provider, fake tools, a disk that loses power, and a kernel that restarts from its log. Six oracles and a determinism check watch it from outside, and ten planted bugs show that each one can turn red. A second reader of the log checks what the kernel rebuilds |
 | `ember-edge` | A strict HTTP/1.1 request parser and response writer, without I/O |
 
 - The log format is written down in [docs/interfaces-m0.md](docs/interfaces-m0.md). It is a draft: section 10 lists the decisions to review before it freezes.

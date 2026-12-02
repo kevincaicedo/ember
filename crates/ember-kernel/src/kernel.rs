@@ -68,6 +68,8 @@ pub enum Planted {
     /// Drop every other event that arrives while a parked record is read from disk,
     /// starting with the first (oracle O13).
     DropArrival,
+    /// Treat a request that repeats an idempotency key as a new one (the retry check).
+    ForgetKeys,
 }
 
 /// What a kernel is, and its limits.
@@ -1078,7 +1080,8 @@ impl Kernel {
 
     /// Creates an aproc. The same key with the same body returns the first aproc.
     pub fn create(&mut self, now: Nanos, request: CreateRequest) -> Created {
-        if let Some(seen) = self.creates.get(&(request.tenant, request.key))
+        if !self.planted(Planted::ForgetKeys)
+            && let Some(seen) = self.creates.get(&(request.tenant, request.key))
             && now.0.saturating_sub(seen.time) < DAY_NANOS
         {
             return if seen.body_hash != request.body_hash {
@@ -1144,7 +1147,7 @@ impl Kernel {
     /// The answer to a message whose id was seen in the last 24 hours.
     fn repeat(&self, now: Nanos, apid: Apid, message: &Incoming) -> Option<Posted> {
         let seen = self.seen.get(&(apid, message.msg_id))?;
-        if now.0.saturating_sub(seen.time) >= DAY_NANOS {
+        if now.0.saturating_sub(seen.time) >= DAY_NANOS || self.planted(Planted::ForgetKeys) {
             return None;
         }
         Some(if seen.body_hash != keys::body_hash(&message.body) {

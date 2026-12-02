@@ -156,6 +156,12 @@ mod canaries {
         assert!(caught(Planted::DropArrival, "O13", true) > 0);
     }
 
+    /// The retry check: a request sent again must not happen again.
+    #[test]
+    fn a_forgotten_key_turns_the_retry_check_red() {
+        assert!(caught(Planted::ForgetKeys, "RETRY", true) > 0);
+    }
+
     /// The determinism check: a seed run twice must give the same trace. A map with a random
     /// hasher on the way out of the kernel must break that.
     #[test]

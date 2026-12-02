@@ -10,8 +10,8 @@
 | **M0.2** Types and log format | Batches, record headers, the hash chain, sealing, all 26 payloads, body references, derived keys. Three fuzz targets. [The format](interfaces-m0.md) | The owner's review of the 21 decisions in section 10. The 24 CPU-hour fuzz run. The freeze |
 | **M0.3** Kernel core | The aproc table, the mailbox with duplicate removal, the eight-state slice machine with typed gates, timers, spawn and exit, token budgets, the weighted picker, recovery from the log | InfinityDB's capped containers in place of `std` ones. The 256-byte aproc record (measured in M0.4). More than one shard per cell |
 | **M0.4** Parking at L1 | Quiet aprocs are parked as records of 81 bytes or more. A message, timer, signal or tool result brings one back, at once from memory or after a read from disk. What arrives during the read waits, in order. A density benchmark | The store itself: records stay in memory (`RamPark`), so there is no wake from disk outside the simulator. A budget in bytes in place of a count. Recovery that leaves parked aprocs parked, which needs checkpoints |
-| **M0.5** Simulator | One cell under power cuts and restarts, with a fake provider and fake tools. Oracles O1, O4, O6, O7, O10 and O13 and the determinism check, with nine planted bugs. An independent walker for O7. A campaign runner for gate volumes | The fleet and the network. InfinityDB's `SimDriver`. The retry and event-stream gates, which need the edge. The CI lanes |
-| **M0.6** Edge and dev loop | A strict HTTP/1.1 request parser and response writer, with a smuggling corpus and a fuzz target | Routing, server-sent events, the listener (needs `IoOp::Connect` upstream), `emberd dev`, `ember call`, `ember trace` |
+| **M0.5** Simulator | One cell under power cuts and restarts, with a fake provider and fake tools. Oracles O1, O4, O6, O7, O10 and O13, the retry check and the determinism check, with ten planted bugs. An independent walker for O7. A campaign runner for gate volumes | The fleet and the network. InfinityDB's `SimDriver`. The event-stream gate, which needs the edge. Retries across failover (M4). The CI lanes |
+| **M0.6** Edge and dev loop | A strict HTTP/1.1 request parser and response writer, with a smuggling corpus and a fuzz target | Routing, server-sent events, the listener, `emberd dev`, `ember call`, `ember trace`. The listener needs nothing new from InfinityDB (`AcceptArm` exists). A call to a real model does (`IoOp::Connect`) |
 
 ## What the checks showed
 
@@ -43,6 +43,7 @@ Each world gives its cell room for 0 to 2 aprocs in memory, so aprocs are parked
 | O10 each message consumed once | Advance the mailbox cursor without a turn | 1,276 |
 | O13 progress | Drop the wake-up on some mailbox appends | 520 |
 | O13 progress | Drop what arrives while a parked record is read from disk | 1,235 |
+| Retry: a request sent again has one effect | Treat a repeated idempotency key as new | 2,000 |
 | Determinism | Release what leaves the kernel in the order of a map with a random hasher | 2,000 traces differ |
 
 O13 also checks, at rest, that every timer fired, that every effect has its result or is in doubt, and that every parent was told of each child that exited.
@@ -53,7 +54,8 @@ O13 also checks, at rest, that every timer fired, that every effect has its resu
 |---|---|---|
 | `acked_turn_loss_sim`, `intent_ordering_sim`, `budget_bound_sim`, `message_once_sim`, `replay_equivalence_sim`, `progress_sim` | 0 violations in 10,000 seeds | 0 in 10,000 worlds with power cuts |
 | `replay_determinism` | 1,000 seeds run twice, identical traces | 0 of 2,000 worlds differ |
-| `canaries_red` | 7 of 7 within 1,000 seeds each | 7 of 7, and the two for parking |
+| `canaries_red` | 7 of 7 within 1,000 seeds each | 7 of 7, and three more |
+| `retry_idempotency_sim` | 0 violations in 10,000 seeds, across crashes and failover | 0 in 10,000 worlds with power cuts. No failover yet |
 
 **Two bugs the oracles found.**
 

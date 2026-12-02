@@ -140,6 +140,11 @@ struct Observed {
     exited: BTreeSet<Apid>,
     /// Each notice of a child's exit: the parent, then the child.
     child_notices: BTreeSet<(Apid, Apid)>,
+    /// How many aprocs each client key created, and how many `Msg` and `DeadLetter`
+    /// records each message id has.
+    created_by_key: BTreeMap<Hash16, u32>,
+    msg_copies: BTreeMap<(Apid, Hash16), u32>,
+    dead_copies: BTreeMap<(Apid, Hash16), u32>,
     broken: Option<String>,
 }
 
@@ -173,10 +178,14 @@ impl Observed {
             match &payload {
                 Payload::Create(create) => {
                     self.parents.insert(apid, create.parent);
+                    if create.parent.is_none() {
+                        *self.created_by_key.entry(create.key).or_insert(0) += 1;
+                    }
                 }
                 Payload::Msg(msg) => {
                     self.msgs.insert((apid, msg.msg_id), (aseq, msg.tokens));
                     self.by_aseq.entry(apid).or_default().insert(aseq, msg.tokens);
+                    *self.msg_copies.entry((apid, msg.msg_id)).or_insert(0) += 1;
                     if let (MsgSource::Child, Some(child)) = (msg.source, msg.sender) {
                         self.child_notices.insert((apid, child));
                     }
@@ -190,6 +199,7 @@ impl Observed {
                 }
                 Payload::DeadLetter(dead) => {
                     self.dead.insert((apid, dead.msg_id));
+                    *self.dead_copies.entry((apid, dead.msg_id)).or_insert(0) += 1;
                 }
                 Payload::Intent(intent) => {
                     self.intents.insert(intent.key, intent.class);
@@ -354,8 +364,12 @@ impl World {
         config
     }
 
+    /// Records a broken check. Each check keeps its first five, so one that fails on every
+    /// iteration cannot hide another.
     fn violation(&mut self, text: String) {
-        if self.report.violations.len() < 20 {
+        let check = text.split(':').next().unwrap_or_default();
+        let kept = self.report.violations.iter().filter(|kept| kept.starts_with(check)).count();
+        if kept < 5 {
             self.report.violations.push(text);
         }
     }
@@ -960,6 +974,19 @@ impl World {
             let Some(Some(parent)) = log.parents.get(child) else { continue };
             if !log.exited.contains(parent) && !log.child_notices.contains(&(*parent, *child)) {
                 violations.push(format!("O13: {parent} was never told that {child} exited"));
+            }
+        }
+        // The retry check (ADR-0005): a create or a message that was sent again, any number
+        // of times and across power cuts, has one effect.
+        for root in &self.roots {
+            let made = log.created_by_key.get(&keys::idempotency_hash(&root.key)).copied();
+            if made.unwrap_or(0) > 1 {
+                violations.push(format!("RETRY: one create key made {made:?} aprocs"));
+            }
+        }
+        for ((apid, _), copies) in log.msg_copies.iter().chain(&log.dead_copies) {
+            if *copies > 1 {
+                violations.push(format!("RETRY: a message to {apid} is in the log {copies} times"));
             }
         }
         // O6: a family is never billed more than its root's budget.

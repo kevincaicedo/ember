@@ -68,6 +68,7 @@ fn plant(options: &mut WorldOptions, name: &str) -> Result<(), String> {
         "random-order" => Planted::RandomOrder,
         "park-forgets" => Planted::ParkForgets,
         "drop-arrival" => Planted::DropArrival,
+        "forget-keys" => Planted::ForgetKeys,
         other => return Err(format!("unknown canary {other}")),
     });
     Ok(())
