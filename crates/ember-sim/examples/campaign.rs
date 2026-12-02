@@ -66,6 +66,8 @@ fn plant(options: &mut WorldOptions, name: &str) -> Result<(), String> {
         "cursor-without-turn" => Planted::CursorWithoutTurn,
         "drop-wake" => Planted::DropWake,
         "random-order" => Planted::RandomOrder,
+        "park-forgets" => Planted::ParkForgets,
+        "drop-arrival" => Planted::DropArrival,
         other => return Err(format!("unknown canary {other}")),
     });
     Ok(())
@@ -86,6 +88,9 @@ struct Totals {
     quiet_cuts: u64,
     turns: u64,
     walks: u64,
+    parks: u64,
+    cold_reads: u64,
+    arrivals_held: u64,
     first_failures: Vec<String>,
 }
 
@@ -96,6 +101,9 @@ impl Totals {
         self.quiet_cuts += u64::from(report.quiet_cuts);
         self.turns += report.turns as u64;
         self.walks += report.walks;
+        self.parks += report.parks;
+        self.cold_reads += report.cold_reads;
+        self.arrivals_held += report.arrivals_held;
         if !same_trace {
             self.traces_differ += 1;
         }
@@ -179,6 +187,10 @@ fn main() -> ExitCode {
     println!(
         "worlds {} | red {} | restarts {} | quiet cuts {} | turns {} | walker comparisons {}",
         totals.worlds, totals.red, totals.restarts, totals.quiet_cuts, totals.turns, totals.walks
+    );
+    println!(
+        "aprocs parked {} | records read back from disk {} | messages that waited for a read {}",
+        totals.parks, totals.cold_reads, totals.arrivals_held
     );
     for (oracle, worlds) in &totals.by_oracle {
         println!("  {oracle} red in {worlds} worlds");

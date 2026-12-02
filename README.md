@@ -20,8 +20,8 @@ They are built and sold separately. Later, sandboxes can run inside Ember's runt
 | Crate | What it holds |
 |---|---|
 | `ember-types` | The aproc identifier, and log format v1: batches, record headers, the payloads of all 26 record types, the shard hash chain, sealing with AES-256-GCM-SIV, body references and derived keys |
-| `ember-kernel` | The kernel core without I/O (`kernel`): the aproc table, the mailbox, the slice machine, timers, spawn and exit, token budgets and recovery. `KernelPlane` (`cell`), which runs it on InfinityDB's loop. `DevLog`, a stand-in for InfinityDB's cell log |
-| `ember-sim` | A seeded world: clients, a fake model provider, fake tools, a disk that loses power, and a kernel that restarts from its log. Six oracles and a determinism check watch it from outside, each with a planted bug that turns it red. A second reader of the log checks what the kernel rebuilds |
+| `ember-kernel` | The kernel core without I/O (`kernel`): the aproc table, the mailbox, the slice machine, timers, spawn and exit, token budgets, parking and recovery. `KernelPlane` (`cell`), which runs it on InfinityDB's loop. `DevLog`, a stand-in for InfinityDB's cell log |
+| `ember-sim` | A seeded world: clients, a fake model provider, fake tools, a disk that loses power, and a kernel that restarts from its log. Six oracles and a determinism check watch it from outside, and nine planted bugs show that each one can turn red. A second reader of the log checks what the kernel rebuilds |
 | `ember-edge` | A strict HTTP/1.1 request parser and response writer, without I/O |
 
 - The log format is written down in [docs/interfaces-m0.md](docs/interfaces-m0.md). It is a draft: section 10 lists the decisions to review before it freezes.
@@ -35,6 +35,7 @@ Ember uses the same pinned toolchain as InfinityDB (Rust 1.95.0). `rustup` insta
 cargo test --workspace                      # every test
 cargo test -p ember-sim --features canary   # the same checks, with the planted bug compiled in
 cargo run --release -p ember-sim --example campaign -- --seeds 10000   # many worlds, on every core
+cargo run --release -p ember-kernel --example density -- 1000000 park   # memory per parked aproc
 cargo clippy --workspace --all-targets
 python3 scripts/check-dep-dag.py            # the dependency rules
 cargo +nightly fuzz run batch_decode        # also payload_decode and http_parse, with cargo-fuzz

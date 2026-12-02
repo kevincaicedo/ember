@@ -42,6 +42,10 @@ fn a_world_without_faults_keeps_every_oracle_green() {
     assert!(reports.iter().all(|r| r.restarts == 0));
     // The walker read every world's log.
     assert_eq!(sum(|r| r.walks), 300);
+    // Aprocs were parked, and half of them had to come back from the disk.
+    assert!(sum(|r| r.parks) > 1_800, "parks: {}", sum(|r| r.parks));
+    assert!(sum(|r| r.cold_reads) > 600, "cold reads: {}", sum(|r| r.cold_reads));
+    assert!(sum(|r| r.arrivals_held) > 30, "messages held: {}", sum(|r| r.arrivals_held));
 }
 
 #[test]
@@ -63,6 +67,8 @@ fn power_cuts_and_restarts_keep_every_oracle_green() {
     // The walker read the log after every power cut, and once more at rest.
     let cuts = sum(|r| u64::from(r.restarts)) + sum(|r| u64::from(r.quiet_cuts));
     assert_eq!(sum(|r| r.walks), cuts + 600);
+    assert!(sum(|r| r.parks) > 4_000, "parks: {}", sum(|r| r.parks));
+    assert!(sum(|r| r.cold_reads) > 1_300, "cold reads: {}", sum(|r| r.cold_reads));
 }
 
 #[test]
@@ -136,6 +142,18 @@ mod canaries {
     #[test]
     fn a_dropped_wake_turns_o13_red() {
         assert!(caught(Planted::DropWake, "O13", false) > 0);
+    }
+
+    #[test]
+    fn a_parked_record_that_forgets_turns_o7_red() {
+        assert!(caught(Planted::ParkForgets, "O7", false) > 0);
+    }
+
+    /// A timer, a tool result or a child's exit that arrives during a cold read and is
+    /// dropped leaves an aproc waiting for ever.
+    #[test]
+    fn a_dropped_arrival_turns_o13_red() {
+        assert!(caught(Planted::DropArrival, "O13", true) > 0);
     }
 
     /// The determinism check: a seed run twice must give the same trace. A map with a random

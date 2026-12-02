@@ -17,6 +17,7 @@
 //! | O10 | Each accepted message is consumed by one turn, or dead-lettered. A turn's input is exactly the messages its cursor advance covers | The log at the end |
 //! | O13 | After the faults stop, every accepted message reaches a turn, a dead letter or a held aproc, and the world comes to rest | The end, with a bound on iterations |
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -29,6 +30,7 @@ use ember_kernel::kernel::{
     Aproc, Call, Completion, CreateRequest, Created, Incoming, Kernel, KernelConfig, LoggedBatch,
     ModelOutcome, Outbound, Posted, ToolOutcome,
 };
+use ember_kernel::park::{ParkStore, Taken};
 use ember_types::keys;
 use ember_types::{
     Apid, AprocState, EffectClass, FailReason, Hash16, Lsn, MsgSource, Payload, ResultStatus,
@@ -106,6 +108,12 @@ pub struct WorldReport {
     pub dead_letters: usize,
     /// Answers the kernel dropped at a gate.
     pub gate_drops: u64,
+    /// Aprocs parked, over all boots.
+    pub parks: u64,
+    /// Parked aprocs whose record had to be read from the simulated disk.
+    pub cold_reads: u64,
+    /// Times a client was told that its message waits for a record to be read.
+    pub arrivals_held: u64,
     /// Comparisons of a kernel with the walker's reading of the log (O7).
     pub walks: u64,
     /// Power cuts that found nothing in flight, where O7 compared the two states.
@@ -130,6 +138,8 @@ struct Observed {
     resends: BTreeSet<(Hash16, u16)>,
     held: BTreeSet<Apid>,
     exited: BTreeSet<Apid>,
+    /// Each notice of a child's exit: the parent, then the child.
+    child_notices: BTreeSet<(Apid, Apid)>,
     broken: Option<String>,
 }
 
@@ -167,6 +177,9 @@ impl Observed {
                 Payload::Msg(msg) => {
                     self.msgs.insert((apid, msg.msg_id), (aseq, msg.tokens));
                     self.by_aseq.entry(apid).or_default().insert(aseq, msg.tokens);
+                    if let (MsgSource::Child, Some(child)) = (msg.source, msg.sender) {
+                        self.child_notices.insert((apid, child));
+                    }
                 }
                 Payload::Attempt(attempt) => {
                     self.attempts.insert((apid, aseq), attempt.est_input_tokens);
@@ -242,6 +255,49 @@ struct ToolInFlight {
     outcome: ToolOutcome,
 }
 
+struct ColdInFlight {
+    due: u64,
+    apid: Apid,
+}
+
+/// The records of the parked aprocs, as a store that moves some of them to disk.
+#[derive(Debug)]
+struct Shelf {
+    rng: Rng,
+    ram: BTreeMap<Apid, Vec<u8>>,
+    cold: BTreeMap<Apid, Vec<u8>>,
+}
+
+/// The kernel's handle on the shelf. The world keeps another, to serve the cold reads.
+#[derive(Debug)]
+struct SimPark(Rc<RefCell<Shelf>>);
+
+impl ParkStore for SimPark {
+    fn put(&mut self, apid: Apid, record: Vec<u8>) {
+        let mut shelf = self.0.borrow_mut();
+        // Half of the records are on disk by the time they are wanted again.
+        if shelf.rng.one_in(2) {
+            shelf.cold.insert(apid, record);
+        } else {
+            shelf.ram.insert(apid, record);
+        }
+    }
+
+    fn take(&mut self, apid: Apid) -> Taken {
+        let mut shelf = self.0.borrow_mut();
+        match shelf.ram.remove(&apid) {
+            Some(record) => Taken::Ram(record),
+            None if shelf.cold.contains_key(&apid) => Taken::Cold,
+            None => Taken::Missing,
+        }
+    }
+
+    fn peek(&self, apid: Apid) -> Option<Vec<u8>> {
+        let shelf = self.0.borrow();
+        shelf.ram.get(&apid).or_else(|| shelf.cold.get(&apid)).cloned()
+    }
+}
+
 /// FNV-1a, so the trace hash needs no hasher with a random key.
 struct Fnv(u64);
 
@@ -271,6 +327,11 @@ struct World {
     to_post: usize,
     models: Vec<ModelInFlight>,
     tools: Vec<ToolInFlight>,
+    colds: Vec<ColdInFlight>,
+    shelf: Rc<RefCell<Shelf>>,
+    /// How many aprocs the cell keeps in memory, and how long one must be idle to be parked.
+    hot_aprocs: usize,
+    park_after: u64,
     billed: BTreeMap<Apid, u64>,
     sends_seen: BTreeMap<Hash16, u32>,
     observed: Observed,
@@ -284,6 +345,8 @@ impl World {
     fn config(&self, boot: u64) -> KernelConfig {
         #[allow(unused_mut, reason = "the canary build sets a field")]
         let mut config = KernelConfig::dev(boot);
+        config.hot_aprocs = self.hot_aprocs;
+        config.park_after = self.park_after;
         #[cfg(feature = "canary")]
         {
             config.canary = self.canary;
@@ -329,8 +392,16 @@ impl World {
             boot: batch.boot,
             bytes: &batch.bytes,
         });
+        // Parked records are a projection of the log: a restart starts with none.
+        self.shelf = Rc::new(RefCell::new(Shelf {
+            rng: Rng::new(self.rng.next_u64()),
+            ram: BTreeMap::new(),
+            cold: BTreeMap::new(),
+        }));
+        self.colds.clear();
         let kernel = Kernel::recover(self.config(boot), batches, Nanos(self.now))
-            .map_err(|error| format!("recovery refused the log: {error:?}"))?;
+            .map_err(|error| format!("recovery refused the log: {error:?}"))?
+            .with_park(Box::new(SimPark(Rc::clone(&self.shelf))));
         let log = DevLog::resume(fd, recovery.valid_bytes, recovery.last_lsn).with_boot(boot);
 
         let (census, serve_mark) = CapCensus::new(CellId(0));
@@ -353,6 +424,7 @@ impl World {
         let limits = CellLimits {
             slices_per_iteration: 1 + self.rng.below(24) as u32,
             timers_per_iteration: 1 + self.rng.below(16) as u32,
+            park_scan_per_iteration: 1 + self.rng.below(8) as u32,
         };
         // What recovery read is durable: the observer starts again from the file.
         self.observed = Observed::default();
@@ -401,7 +473,8 @@ impl World {
                 break;
             }
             // Mostly the aprocs the client created, sometimes one of their children.
-            let children: Vec<Apid> = plane.kernel().aprocs().map(|aproc| aproc.apid).collect();
+            let children: Vec<Apid> =
+                plane.kernel().snapshot().iter().map(|aproc| aproc.apid).collect();
             let apid = if self.rng.one_in(5) && !children.is_empty() {
                 children[self.rng.below(children.len() as u64) as usize]
             } else {
@@ -431,7 +504,13 @@ impl World {
         };
         match plane.kernel_mut().post(Nanos(self.now), post.apid, message) {
             // Answered when the `202` or the `410` arrives.
-            Posted::Accepted { .. } | Posted::Gone | Posted::Committing => {}
+            Posted::Accepted { .. } | Posted::DeadLettered | Posted::Committing => {}
+            // The dead letter survived a power cut that the `410` did not. It is durable,
+            // so the client may be told now.
+            Posted::Gone => self.posts[index].answered = true,
+            // The aproc's record is on its way from disk. The answer follows, or the
+            // client sends again.
+            Posted::Waking => self.report.arrivals_held += 1,
             Posted::Duplicate { .. } => {
                 // The first copy survived a power cut, so the client may be told again.
                 self.posts[index].answered = true;
@@ -464,6 +543,16 @@ impl World {
         self.tools = later;
         for send in due {
             plane.kernel_mut().tool_done(Nanos(now), send.apid, send.key, send.outcome);
+        }
+        let (due, later): (Vec<ColdInFlight>, Vec<ColdInFlight>) =
+            std::mem::take(&mut self.colds).into_iter().partition(|read| read.due <= now);
+        self.colds = later;
+        for read in due {
+            let record = self.shelf.borrow_mut().cold.remove(&read.apid);
+            match record {
+                Some(record) => plane.kernel_mut().hydrated(Nanos(now), read.apid, &record),
+                None => self.violation(format!("O7: the record of {} is not on disk", read.apid)),
+            }
         }
     }
 
@@ -641,6 +730,10 @@ impl World {
                 self.hash.u64(u64::from(to.code()));
                 self.hash.u64(u64::from(reason.code()));
             }
+            Outbound::ColdRead { apid } => {
+                self.hash.u64(8);
+                self.hash.bytes(&apid.to_bytes());
+            }
         }
     }
 
@@ -742,6 +835,12 @@ impl World {
                     self.tool_send(apid, key, class, send)
                 }
                 Outbound::StateChanged { .. } => {}
+                Outbound::ColdRead { apid } => {
+                    // A read from the simulated disk: tens of microseconds to milliseconds.
+                    let due = self.now + 20_000 + self.rng.below(6_000_000);
+                    self.colds.push(ColdInFlight { due, apid });
+                    self.report.cold_reads += 1;
+                }
             }
         }
     }
@@ -753,6 +852,7 @@ impl World {
             && self.roots.iter().all(|root| root.apid.is_some())
             && self.models.is_empty()
             && self.tools.is_empty()
+            && self.colds.is_empty()
             && plane.settled()
             && plane.kernel().next_deadline().is_none()
     }
@@ -843,6 +943,25 @@ impl World {
                 ));
             }
         }
+        // O13: at rest every timer has fired, every effect has its result or is in doubt,
+        // and every parent knows about each child that exited.
+        for aproc in live {
+            let apid = aproc.apid;
+            if aproc.timer_entries().next().is_some() {
+                violations.push(format!("O13: a timer of {apid} never fired"));
+            }
+            let waiting = aproc.effects().filter(|(_, _, in_doubt)| !in_doubt).count();
+            if waiting > 0 && aproc.state != AprocState::Exited {
+                violations
+                    .push(format!("O13: {waiting} effects of {apid} got no result and no doubt"));
+            }
+        }
+        for child in &log.exited {
+            let Some(Some(parent)) = log.parents.get(child) else { continue };
+            if !log.exited.contains(parent) && !log.child_notices.contains(&(*parent, *child)) {
+                violations.push(format!("O13: {parent} was never told that {child} exited"));
+            }
+        }
         // O6: a family is never billed more than its root's budget.
         let mut family: BTreeMap<Apid, u64> = BTreeMap::new();
         for (apid, billed) in &self.billed {
@@ -884,6 +1003,10 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
     let to_post = 10 + rng.below(70) as usize;
     // Every draw happens whatever the options are, so a seed names the same world.
     let cut_points: Vec<u64> = (0..rng.below(4)).map(|_| 3 + rng.below(90)).collect();
+    // A cell with room for very few aprocs, so that parking happens all the time.
+    let hot_aprocs = rng.below(3) as usize;
+    let park_after = rng.below(3_000_000);
+    let shelf = Shelf { rng: Rng::new(0), ram: BTreeMap::new(), cold: BTreeMap::new() };
     let mut world = World {
         rng,
         #[cfg(feature = "canary")]
@@ -896,6 +1019,10 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
         to_post,
         models: Vec::new(),
         tools: Vec::new(),
+        colds: Vec::new(),
+        shelf: Rc::new(RefCell::new(shelf)),
+        hot_aprocs,
+        park_after,
         billed: BTreeMap::new(),
         sends_seen: BTreeMap::new(),
         observed: Observed::default(),
@@ -941,8 +1068,9 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
                 // answers the calls it has, and the restarted kernel must drop those answers.
                 let quiet = plane.settled();
                 let before = plane.kernel().state_hash();
-                let live: Vec<Aproc> = plane.kernel().aprocs().cloned().collect();
+                let live: Vec<Aproc> = plane.kernel().snapshot();
                 world.report.gate_drops += plane.kernel().stats().gate_drops;
+                world.report.parks += plane.kernel().stats().parks;
                 drop((cell, plane, file));
                 let cut_seed = world.rng.next_u64();
                 world.disk.power_cut(cut_seed);
@@ -963,7 +1091,7 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
                 let walk = Walk::of(&recovery.batches, &config.generation_key);
                 match (Kernel::replay(config, batches), walk) {
                     (Ok(replayed), Ok(walk)) => {
-                        let rebuilt: Vec<Aproc> = replayed.aprocs().cloned().collect();
+                        let rebuilt: Vec<Aproc> = replayed.snapshot();
                         world.compare("after a power cut", &walk, &rebuilt);
                         if quiet {
                             world.report.quiet_cuts += 1;
@@ -987,8 +1115,9 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
             }
             if world.at_rest(&plane) {
                 live_hash = Some(plane.kernel().state_hash());
-                live = plane.kernel().aprocs().cloned().collect();
+                live = plane.kernel().snapshot();
                 world.report.gate_drops += plane.kernel().stats().gate_drops;
+                world.report.parks += plane.kernel().stats().parks;
                 break 'boots;
             }
             if world.report.iterations >= ITERATION_LIMIT {
@@ -999,7 +1128,7 @@ pub fn run_world(seed: u64, options: WorldOptions) -> WorldReport {
                     world.tools.len()
                 ));
                 live_hash = Some(plane.kernel().state_hash());
-                live = plane.kernel().aprocs().cloned().collect();
+                live = plane.kernel().snapshot();
                 break 'boots;
             }
         }

@@ -14,6 +14,7 @@
 pub mod cell;
 pub mod devlog;
 pub mod kernel;
+pub mod park;
 mod plane;
 pub mod sched;
 pub mod wheel;

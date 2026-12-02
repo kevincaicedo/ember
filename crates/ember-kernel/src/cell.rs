@@ -27,11 +27,17 @@ pub struct CellLimits {
     pub slices_per_iteration: u32,
     /// The most timers fired in one iteration.
     pub timers_per_iteration: u32,
+    /// The most aprocs looked at in one iteration when the cell has aprocs to park.
+    pub park_scan_per_iteration: u32,
 }
 
 impl Default for CellLimits {
     fn default() -> CellLimits {
-        CellLimits { slices_per_iteration: 32, timers_per_iteration: 64 }
+        CellLimits {
+            slices_per_iteration: 32,
+            timers_per_iteration: 64,
+            park_scan_per_iteration: 64,
+        }
     }
 }
 
@@ -155,6 +161,15 @@ impl CellPlane for KernelPlane {
         let started = self.kernel.run(cx.now, self.limits.slices_per_iteration);
         cx.charge(GroupClass::Foreground, started);
         self.rearm(cx);
+    }
+
+    fn maintain(&mut self, cx: &mut LoopCx<'_>) {
+        if self.failed() {
+            return;
+        }
+        // Eviction is maintenance work (ADR-0001 D1): it never takes a slice's turn.
+        let parked = self.kernel.park(cx.now, self.limits.park_scan_per_iteration as usize);
+        cx.charge(GroupClass::Maintenance, u32::try_from(parked).unwrap_or(u32::MAX));
     }
 
     fn seal_log(&mut self, cx: &mut LoopCx<'_>) {

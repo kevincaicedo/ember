@@ -20,6 +20,7 @@
 //! (M2), money (budgets count tokens), and more than one shard per cell.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 
 use ember_types::keys;
 use ember_types::{
@@ -32,8 +33,11 @@ use ember_types::{
 };
 use inf_foundation::time::Nanos;
 
+use crate::park::{ParkStore, RamPark, Taken};
 use crate::sched::Scheduler;
 use crate::wheel::TimerWheel;
+
+mod record;
 
 /// The idempotency window, in log time (ADR-0005 D7).
 const DAY_NANOS: u64 = 24 * 60 * 60 * 1_000_000_000;
@@ -59,6 +63,11 @@ pub enum Planted {
     /// Hand out what leaves the kernel in the order of a map with a random hasher (the
     /// determinism check).
     RandomOrder,
+    /// Park an aproc without what it has spent (oracle O7).
+    ParkForgets,
+    /// Drop every other event that arrives while a parked record is read from disk,
+    /// starting with the first (oracle O13).
+    DropArrival,
 }
 
 /// What a kernel is, and its limits.
@@ -84,6 +93,11 @@ pub struct KernelConfig {
     pub max_output_tokens: u32,
     /// The failed attempts in a row after which an aproc is held.
     pub max_attempts: u16,
+    /// The aprocs the cell keeps in memory before it parks quiet ones (ADR-0003 D6). It
+    /// stands in for a budget in bytes.
+    pub hot_aprocs: usize,
+    /// An aproc used in the last `park_after` nanoseconds is never parked.
+    pub park_after: u64,
     /// The planted bug to run with.
     #[cfg(feature = "canary")]
     pub canary: Option<Planted>,
@@ -104,6 +118,8 @@ impl KernelConfig {
             slice_token_cap: 8_000,
             max_output_tokens: 1_024,
             max_attempts: 3,
+            hot_aprocs: 65_536,
+            park_after: 10_000_000_000,
             #[cfg(feature = "canary")]
             canary: None,
         }
@@ -177,9 +193,16 @@ pub enum Posted {
     /// The first copy is not durable yet: `409`, try again. Answering "duplicate" now would
     /// acknowledge a message a crash can still lose.
     Committing,
+    /// The aproc is parked and its record is being read from disk. The answer follows as
+    /// [`Outbound::Accepted`] or [`Outbound::Gone`].
+    Waking,
     /// No such aproc.
     Unknown,
-    /// The aproc has exited. The message is dead-lettered.
+    /// The aproc has exited, and the message was dead-lettered now. [`Outbound::Gone`]
+    /// follows when the dead letter is durable.
+    DeadLettered,
+    /// The aproc has exited, and this message's dead letter is durable: `410` now. This is
+    /// the answer to a repeat, so no [`Outbound::Gone`] follows.
     Gone,
 }
 
@@ -326,6 +349,13 @@ pub enum Outbound {
         /// Why, for a hold.
         reason: HeldReason,
     },
+    /// A parked aproc is needed and its record is on disk. The host reads it and calls
+    /// [`Kernel::hydrated`]. This one does not wait for the log: it changes nothing a
+    /// client can see.
+    ColdRead {
+        /// The aproc.
+        apid: Apid,
+    },
 }
 
 /// A message waiting in a mailbox.
@@ -405,6 +435,8 @@ pub struct Aproc {
     effects: BTreeMap<Hash16, OpenEffect>,
     timers: BTreeMap<u64, u64>,
     slice: Slice,
+    /// When it was last used, on the loop's clock. In memory only: it decides who is parked.
+    used: u64,
 }
 
 impl Aproc {
@@ -458,6 +490,33 @@ struct CreateSeen {
     body_hash: Hash16,
     time: u64,
     sseq: u64,
+}
+
+/// All the kernel keeps of a parked aproc. Its record is in the store.
+#[derive(Copy, Clone, Debug)]
+struct Parked {
+    /// Whether its record is being read from disk.
+    reading: bool,
+}
+
+/// Something that arrived for an aproc whose record is being read from disk.
+#[derive(Debug)]
+enum Arrival {
+    Post(Incoming),
+    Signal(Signal),
+    Timer(u64),
+    Tool(Hash16, ToolOutcome),
+    ChildExit(Apid),
+}
+
+/// Whether an aproc can be used now.
+enum Touch {
+    /// It is in memory.
+    Hot,
+    /// It is parked, and its record is being read from disk.
+    Reading,
+    /// There is no such aproc.
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -546,6 +605,12 @@ pub struct KernelStats {
     pub crashed_attempts: u64,
     /// Effects sent again at recovery.
     pub resends: u64,
+    /// Aprocs parked.
+    pub parks: u64,
+    /// Parked aprocs brought back to memory.
+    pub hydrations: u64,
+    /// Of those, the ones whose record had to be read from disk.
+    pub cold_reads: u64,
 }
 
 /// See the module documentation.
@@ -553,7 +618,15 @@ pub struct KernelStats {
 pub struct Kernel {
     config: KernelConfig,
     shard: u32,
+    /// The aprocs in memory.
     table: BTreeMap<Apid, Aproc>,
+    /// The parked aprocs: their records are in `park`.
+    parked: BTreeMap<Apid, Parked>,
+    park: Box<dyn ParkStore>,
+    /// What arrived for an aproc while its record was read from disk, in order.
+    arrivals: BTreeMap<Apid, Vec<Arrival>>,
+    /// Where the last search for aprocs to park stopped.
+    hand: Option<Apid>,
     sched: Scheduler,
     wheel: TimerWheel,
     seen: BTreeMap<(Apid, Hash16), Seen>,
@@ -589,6 +662,10 @@ impl Kernel {
             shard: shard_id(config.group, config.shard),
             config,
             table: BTreeMap::new(),
+            parked: BTreeMap::new(),
+            park: Box::new(RamPark::default()),
+            arrivals: BTreeMap::new(),
+            hand: None,
             sched: Scheduler::default(),
             wheel: TimerWheel::new(),
             seen: BTreeMap::new(),
@@ -605,6 +682,15 @@ impl Kernel {
             failed: false,
             stats: KernelStats::default(),
         }
+    }
+
+    /// The same kernel with `store` as the place for parked records. Call it before
+    /// anything is parked: on a new kernel, or on one that recovery just returned.
+    #[must_use]
+    pub fn with_park(mut self, store: Box<dyn ParkStore>) -> Kernel {
+        debug_assert!(self.parked.is_empty());
+        self.park = store;
+        self
     }
 
     /// A kernel rebuilt from its log: every batch is checked against the shard's hash chain
@@ -790,6 +876,7 @@ impl Kernel {
                     effects: BTreeMap::new(),
                     timers: BTreeMap::new(),
                     slice: Slice::Idle,
+                    used: time,
                 },
             );
             self.creates.insert(
@@ -810,6 +897,7 @@ impl Kernel {
         let Some(aproc) = self.table.get_mut(&apid) else { return };
         aproc.aseq = aseq;
         aproc.head_sseq = sseq;
+        aproc.used = aproc.used.max(time);
         match payload {
             Payload::Msg(msg) => {
                 aproc.mailbox.push_back(Pending { aseq, msg_id: msg.msg_id, tokens: msg.tokens });
@@ -1032,24 +1120,53 @@ impl Kernel {
 
     /// Appends a message to an aproc's mailbox.
     pub fn post(&mut self, now: Nanos, apid: Apid, message: Incoming) -> Posted {
+        match self.touch(now, apid) {
+            Touch::Unknown => Posted::Unknown,
+            Touch::Hot => self.post_hot(now, apid, message),
+            Touch::Reading => {
+                // The index of ids is in memory, so a repeat is answered without the record.
+                if let Some(answer) = self.repeat(now, apid, &message) {
+                    return answer;
+                }
+                // A client that sends again while the read is under way adds nothing.
+                let queue = self.arrivals.entry(apid).or_default();
+                let waiting = queue.iter().any(
+                    |arrival| matches!(arrival, Arrival::Post(held) if held.msg_id == message.msg_id),
+                );
+                if !waiting {
+                    queue.push(Arrival::Post(message));
+                }
+                Posted::Waking
+            }
+        }
+    }
+
+    /// The answer to a message whose id was seen in the last 24 hours.
+    fn repeat(&self, now: Nanos, apid: Apid, message: &Incoming) -> Option<Posted> {
+        let seen = self.seen.get(&(apid, message.msg_id))?;
+        if now.0.saturating_sub(seen.time) >= DAY_NANOS {
+            return None;
+        }
+        Some(if seen.body_hash != keys::body_hash(&message.body) {
+            Posted::Mismatch
+        } else if seen.sseq > self.durable {
+            Posted::Committing
+        } else if seen.dead {
+            Posted::Gone
+        } else {
+            Posted::Duplicate { aseq: seen.aseq }
+        })
+    }
+
+    fn post_hot(&mut self, now: Nanos, apid: Apid, message: Incoming) -> Posted {
         let Some(aproc) = self.table.get(&apid) else { return Posted::Unknown };
         let (tenant, exited) = (aproc.tenant, aproc.state == AprocState::Exited);
-        if let Some(seen) = self.seen.get(&(apid, message.msg_id))
-            && now.0.saturating_sub(seen.time) < DAY_NANOS
-        {
-            return if seen.body_hash != keys::body_hash(&message.body) {
-                Posted::Mismatch
-            } else if seen.sseq > self.durable {
-                Posted::Committing
-            } else if seen.dead {
-                Posted::Gone
-            } else {
-                Posted::Duplicate { aseq: seen.aseq }
-            };
+        if let Some(answer) = self.repeat(now, apid, &message) {
+            return answer;
         }
         if exited {
             self.dead_letter(now, apid, tenant, message);
-            return Posted::Gone;
+            return Posted::DeadLettered;
         }
         let msg_id = message.msg_id;
         let aseq = self.append(now, apid, tenant, message);
@@ -1058,8 +1175,20 @@ impl Kernel {
         Posted::Accepted { aseq }
     }
 
-    /// Applies a signal: out of band, so it does not wait for a slice (ADR-0003 D3).
+    /// Applies a signal: out of band, so it does not wait for a slice (ADR-0003 D3). Returns
+    /// whether it changed the aproc, or will once its record is back from disk.
     pub fn signal(&mut self, now: Nanos, apid: Apid, signal: Signal) -> bool {
+        match self.touch(now, apid) {
+            Touch::Unknown => false,
+            Touch::Hot => self.signal_hot(now, apid, signal),
+            Touch::Reading => {
+                self.arrivals.entry(apid).or_default().push(Arrival::Signal(signal));
+                true
+            }
+        }
+    }
+
+    fn signal_hot(&mut self, now: Nanos, apid: Apid, signal: Signal) -> bool {
         let Some(aproc) = self.table.get(&apid) else { return false };
         let (tenant, from, held) = (aproc.tenant, aproc.state, aproc.held);
         match signal {
@@ -1165,21 +1294,192 @@ impl Kernel {
         let to = AprocState::Exited;
         self.defer(Outbound::StateChanged { apid, to, reason: HeldReason::None });
         self.refresh(apid);
-        if let Some(parent) = parent
-            && let Some(parent_aproc) = self.table.get(&parent)
-            && parent_aproc.state != AprocState::Exited
-        {
-            let parent_tenant = parent_aproc.tenant;
-            let notice = Incoming {
-                msg_id: keys::child_exit_msg_id(apid),
-                source: MsgSource::Child,
-                sender: Some(apid),
-                tokens: 16,
-                body: Vec::new(),
-            };
-            self.append(now, parent, parent_tenant, notice);
-            self.wake(parent);
+        if let Some(parent) = parent {
+            match self.touch(now, parent) {
+                Touch::Hot => self.child_exit_hot(now, parent, apid),
+                Touch::Reading => {
+                    self.arrivals.entry(parent).or_default().push(Arrival::ChildExit(apid));
+                }
+                Touch::Unknown => {}
+            }
         }
+    }
+
+    /// Tells a parent that a child exited. The message's id is a function of the child, so
+    /// telling it twice appends once. Recovery relies on that (ADR-0003 D5).
+    fn child_exit_hot(&mut self, now: Nanos, parent: Apid, child: Apid) {
+        let Some(parent_aproc) = self.table.get(&parent) else { return };
+        let msg_id = keys::child_exit_msg_id(child);
+        if parent_aproc.state == AprocState::Exited || self.seen.contains_key(&(parent, msg_id)) {
+            return;
+        }
+        let tenant = parent_aproc.tenant;
+        let notice = Incoming {
+            msg_id,
+            source: MsgSource::Child,
+            sender: Some(child),
+            tokens: 16,
+            body: Vec::new(),
+        };
+        self.append(now, parent, tenant, notice);
+        self.wake(parent);
+    }
+
+    // ----- parking -----
+
+    /// Makes an aproc usable: it is in memory, or its record is on its way from disk.
+    fn touch(&mut self, now: Nanos, apid: Apid) -> Touch {
+        if let Some(aproc) = self.table.get_mut(&apid) {
+            aproc.used = aproc.used.max(now.0);
+            return Touch::Hot;
+        }
+        match self.parked.get(&apid) {
+            None => return Touch::Unknown,
+            Some(parked) if parked.reading => return Touch::Reading,
+            Some(_) => {}
+        }
+        match self.park.take(apid) {
+            Taken::Ram(record) => {
+                if self.hydrate(now, apid, &record) {
+                    Touch::Hot
+                } else {
+                    Touch::Unknown
+                }
+            }
+            Taken::Cold => {
+                if let Some(parked) = self.parked.get_mut(&apid) {
+                    parked.reading = true;
+                }
+                self.stats.cold_reads += 1;
+                self.out.push(Outbound::ColdRead { apid });
+                Touch::Reading
+            }
+            Taken::Missing => {
+                // A parked aproc whose record is gone cannot be served. Stop, and let a
+                // restart rebuild it from the log.
+                self.failed = true;
+                Touch::Unknown
+            }
+        }
+    }
+
+    /// Puts a parked record back in memory.
+    fn hydrate(&mut self, now: Nanos, apid: Apid, record: &[u8]) -> bool {
+        match Aproc::from_record(record, now.0) {
+            Ok(aproc) if aproc.apid == apid => {
+                self.parked.remove(&apid);
+                self.table.insert(apid, aproc);
+                self.stats.hydrations += 1;
+                true
+            }
+            _ => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    /// The bytes of a cold read are back. What arrived for the aproc meanwhile is applied
+    /// in the order it arrived (ADR-0003 D9).
+    pub fn hydrated(&mut self, now: Nanos, apid: Apid, record: &[u8]) {
+        if !self.parked.get(&apid).is_some_and(|parked| parked.reading)
+            || !self.hydrate(now, apid, record)
+        {
+            return;
+        }
+        let arrivals = self.arrivals.remove(&apid).unwrap_or_default();
+        let drop_some = self.planted(Planted::DropArrival);
+        for (index, arrival) in arrivals.into_iter().enumerate() {
+            if drop_some && index % 2 == 0 {
+                continue;
+            }
+            match arrival {
+                Arrival::Post(message) => {
+                    self.post_hot(now, apid, message);
+                }
+                Arrival::Signal(signal) => {
+                    self.signal_hot(now, apid, signal);
+                }
+                Arrival::Timer(timer) => self.timer_hot(now, apid, timer),
+                Arrival::Tool(key, outcome) => self.tool_hot(now, apid, key, outcome),
+                Arrival::ChildExit(child) => self.child_exit_hot(now, apid, child),
+            }
+        }
+    }
+
+    /// Parks aprocs that nothing is waiting to run, while more than `hot_aprocs` are in
+    /// memory (ADR-0003 D6). It looks at up to `scan` aprocs from where the last call
+    /// stopped, and never parks one used in the last `park_after` nanoseconds. Returns how
+    /// many it parked.
+    pub fn park(&mut self, now: Nanos, scan: usize) -> usize {
+        if self.failed || self.table.len() <= self.config.hot_aprocs {
+            return 0;
+        }
+        let over = self.table.len() - self.config.hot_aprocs;
+        let from = self.hand.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut chosen = Vec::new();
+        let mut last = self.hand;
+        // Past the last aproc, the next search starts from the first.
+        let mut next = None;
+        for (looked, (apid, aproc)) in self.table.range((from, Bound::Unbounded)).enumerate() {
+            if looked == scan || chosen.len() == over {
+                // Stopped early: the next search goes on after the last aproc looked at.
+                next = last;
+                break;
+            }
+            last = Some(*apid);
+            let quiet = aproc.slice == Slice::Idle
+                && aproc.open_attempt.is_none()
+                && !self.sched.contains(*apid)
+                && now.0.saturating_sub(aproc.used) >= self.config.park_after;
+            if quiet {
+                chosen.push(*apid);
+            }
+        }
+        self.hand = next;
+        let forgets = self.planted(Planted::ParkForgets);
+        let mut parked = 0;
+        for apid in chosen {
+            let Some(aproc) = self.table.get_mut(&apid) else { continue };
+            if forgets {
+                aproc.spent_tokens = 0;
+            }
+            // A record too large for its counts stays in memory.
+            let Ok(record) = aproc.to_record() else { continue };
+            self.table.remove(&apid);
+            self.park.put(apid, record);
+            self.parked.insert(apid, Parked { reading: false });
+            parked += 1;
+        }
+        self.stats.parks += parked as u64;
+        parked
+    }
+
+    /// Whether an aproc is parked.
+    #[must_use]
+    pub fn is_parked(&self, apid: Apid) -> bool {
+        self.parked.contains_key(&apid)
+    }
+
+    /// How many aprocs are in memory, and how many are parked.
+    #[must_use]
+    pub fn residency(&self) -> (usize, usize) {
+        (self.table.len(), self.parked.len())
+    }
+
+    /// Every aproc in id order, parked or not. A parked one is read back from the store,
+    /// so this is for checks and inspection.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<Aproc> {
+        let mut all: Vec<Aproc> = self.table.values().cloned().collect();
+        for apid in self.parked.keys() {
+            let record = self.park.peek(*apid);
+            if let Some(aproc) = record.and_then(|bytes| Aproc::from_record(&bytes, 0).ok()) {
+                all.push(aproc);
+            }
+        }
+        all.sort_by_key(|aproc| aproc.apid);
+        all
     }
 
     // ----- timers -----
@@ -1196,23 +1496,34 @@ impl Kernel {
         let due = self.wheel.drain_due(now, max);
         let fired = due.len();
         for entry in due {
-            let Some(aproc) = self.table.get(&entry.apid) else { continue };
-            let tenant = aproc.tenant;
-            let msg_id = keys::timer_msg_id(entry.timer);
-            if self.seen.contains_key(&(entry.apid, msg_id)) {
-                continue;
+            match self.touch(now, entry.apid) {
+                Touch::Hot => self.timer_hot(now, entry.apid, entry.timer),
+                Touch::Reading => {
+                    let arrival = Arrival::Timer(entry.timer);
+                    self.arrivals.entry(entry.apid).or_default().push(arrival);
+                }
+                Touch::Unknown => {}
             }
-            let message = Incoming {
-                msg_id,
-                source: MsgSource::Timer,
-                sender: None,
-                tokens: 8,
-                body: Vec::new(),
-            };
-            self.append(now, entry.apid, tenant, message);
-            self.wake(entry.apid);
         }
         fired
+    }
+
+    fn timer_hot(&mut self, now: Nanos, apid: Apid, timer: u64) {
+        let Some(aproc) = self.table.get(&apid) else { return };
+        let tenant = aproc.tenant;
+        let msg_id = keys::timer_msg_id(timer);
+        if self.seen.contains_key(&(apid, msg_id)) {
+            return;
+        }
+        let message = Incoming {
+            msg_id,
+            source: MsgSource::Timer,
+            sender: None,
+            tokens: 8,
+            body: Vec::new(),
+        };
+        self.append(now, apid, tenant, message);
+        self.wake(apid);
     }
 
     // ----- the slice machine -----
@@ -1542,6 +1853,16 @@ impl Kernel {
     /// A tool answered. The `Result` and the message that wakes the aproc are one record
     /// group (ADR-0008 D1).
     pub fn tool_done(&mut self, now: Nanos, apid: Apid, key: Hash16, outcome: ToolOutcome) {
+        match self.touch(now, apid) {
+            Touch::Hot => self.tool_hot(now, apid, key, outcome),
+            Touch::Reading => {
+                self.arrivals.entry(apid).or_default().push(Arrival::Tool(key, outcome));
+            }
+            Touch::Unknown => self.stats.gate_drops += 1,
+        }
+    }
+
+    fn tool_hot(&mut self, now: Nanos, apid: Apid, key: Hash16, outcome: ToolOutcome) {
         // The gate: the effect must be open on an aproc that still runs.
         let open =
             self.table.get(&apid).filter(|aproc| aproc.state != AprocState::Exited).and_then(
@@ -1757,17 +2078,29 @@ impl Kernel {
             }
             self.refresh(apid);
         }
+        // A child can exit while its parent's record is on its way from disk. A crash then
+        // loses the notice, which was still waiting. Its id is a function of the child, so
+        // writing it here appends it once.
+        let exited: Vec<(Apid, Apid)> = self
+            .table
+            .values()
+            .filter(|aproc| aproc.state == AprocState::Exited)
+            .filter_map(|aproc| aproc.parent.map(|parent| (parent, aproc.apid)))
+            .collect();
+        for (parent, child) in exited {
+            self.child_exit_hot(now, parent, child);
+        }
     }
 
     // ----- reading -----
 
-    /// One aproc.
+    /// One aproc, when it is in memory. See [`Kernel::is_parked`].
     #[must_use]
     pub fn aproc(&self, apid: Apid) -> Option<&Aproc> {
         self.table.get(&apid)
     }
 
-    /// Every aproc, in id order.
+    /// The aprocs in memory, in id order. [`Kernel::snapshot`] has the parked ones too.
     pub fn aprocs(&self) -> impl Iterator<Item = &Aproc> {
         self.table.values()
     }
@@ -1797,16 +2130,19 @@ impl Kernel {
             && self.waiting.is_empty()
             && self.out.is_empty()
             && self.sched.is_empty()
+            && self.arrivals.is_empty()
+            && self.parked.values().all(|parked| !parked.reading)
             && self.table.values().all(|aproc| aproc.slice == Slice::Idle)
     }
 
-    /// A hash of the state the log defines: every aproc's durable fields, in id order. What
-    /// lives only in memory (the slice in progress, the run queues) is left out, so a
-    /// kernel and its recovery from the same log hash the same (oracle O7).
+    /// A hash of the state the log defines: every aproc's durable fields, in id order,
+    /// parked or not. What lives only in memory (the slice in progress, the run queues, who
+    /// is parked) is left out, so a kernel and its recovery from the same log hash the same
+    /// (oracle O7).
     #[must_use]
     pub fn state_hash(&self) -> u64 {
         let mut hash = Fnv::new();
-        for aproc in self.table.values() {
+        for aproc in &self.snapshot() {
             hash.bytes(&aproc.apid.to_bytes());
             let lifecycle = match aproc.state {
                 AprocState::Held => 1,
